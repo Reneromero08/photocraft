@@ -125,15 +125,45 @@ the palette was later sampled from the real app.
 
 ---
 
-## Code state these designs refer to
+## PR history and commit lineage
 
-Branch `timelapse-native-stroke` in this repo, on top of `origin/main`, contains:
-- `4cd071fc6` — original PR #5899 timelapse implementation (@VegaEX)
-- `e5e2f6d7e` — stroke-event-driven capture; debounce default 0
-- `e8750a2a4` — i18n port and panel adaptation to current main
-- `c2f3d3057` — test adaptation and ID deprecation cleanup
+### Upstream PR #5899 — source of the work
+Receipt: `https://github.com/storytold/photocraft/pull/5899`
 
-Verified on that tree:
+| Field | Value |
+|---|---|
+| Title | Window › Timelapse: record a painting session as a video, with reference layers left out (#5004) |
+| Author / head | `VegaEX/photocraft`, branch `feat/timelapse-recorder` |
+| Head SHA | `ca57abc65d28105c0908dda7d0377c68dad92c84` |
+| Created | 2026-10-14T23:48:48Z |
+| Last updated | 2026-11-05T22:15:08Z |
+| State | **open, not merged** |
+
+Its single upstream commit:
+- `ca57abc65d28105c0908dda7d0377c68dad92c84` (2026-10-14) — `feat(ui): Window › Timelapse records a painting session as a video (#5004)`. Introduced `crates/ui-egui/src/timelapse.rs`, JPEG frames into `<document>_timelapse/`, `session.json` resume, REF_ prefix hiding, worker-thread capture and ffmpeg export of `full_timelapse.mp4` + `sped_up_30s.mp4`. Original default was interval-based capture (20 s).
+
+### Why we did not merge through the original PR
+- #5899 remained open/unmerged and had one unaddressed CHANGES_REQUESTED review (`FredApps`, 2026-10-17): hard-coded log strings not via `tl!()`, conflicts with main, ffmpeg scope question.
+- We took the work directly, rebased it onto current `main` (`ac2e39a063097f6760054554b834d58e14695044`), and kept the original commit as the base of our branch so authorship is preserved.
+
+### Our fork and PR
+Fork: `https://github.com/Reneromero08/photocraft`
+Branch: `timelapse-native-stroke`
+Draft PR: `https://github.com/Reneromero08/photocraft/pull/1`
+- Created 2026-11-27T20:56:36Z; last updated 2026-11-27T21:15:00Z; state **open, draft**; base `main` ← head `timelapse-native-stroke`.
+- Purpose: bot review (Greptile / CodeRabbit) and iteration before a direct upstream PR from our fork. No middleman PR into VegaEX's branch.
+
+### Our branch commits (newest first, local)
+| SHA | Date | Commit |
+|---|---|---|
+| `c6ae196265636f611ca8637c3418c9b5aa1242ba` | 2026-11-27 | `docs(ui): archive timelapse panel UX research and design iterations` (this folder) |
+| `c2f3d305772c8e71fdc2a9582ac69d755de4d5b1` | 2026-11-27 | `test(ui): adapt timelapse tests to current LayerTree API and clean ID deprecations` |
+| `e8750a2a42d3862abe27527b9f3bd2c23bd2462c` | 2026-11-27 | `fix(ui): port timelapse strings to i18n and adapt panel to current main` |
+| `e5e2f6d7e81a03d715d3d7596819895cd88629dd` | 2026-11-24 | `fix(ui): stroke-event-driven timelapse capture (debounce 0 = every revision)` |
+| `4cd071fc6274604c135545679a2f37a3924bcc16` | 2026-10-14 | original PR #5899 implementation (rebased, author preserved) |
+| `ac2e39a063097f6760054554b834d58e14695044` | 2026-11-25 | base: `origin/main` at rebase time |
+
+### Verification on that tree
 - `cargo build --release -p photocraft -j 2` — clean
 - `cargo test -p photocraft-ui-egui --lib timelapse -j 2` — 9 passed
 - end-to-end control-channel test — 30 strokes → 26 frames, filter captured,
@@ -141,4 +171,4 @@ Verified on that tree:
 
 Current export implementation is still the simple two-MP4 export (24 fps full clip
 + 30 s sped clip). The richer export settings in v5 are a design target, not yet
-implemented.
+implemented. All commits are local / on the fork; nothing was pushed to upstream.
