@@ -190,6 +190,7 @@ struct Recorder {
     recording: bool,
     /// Start of the current recording stretch; `None` while stopped.
     record_started: Option<Instant>,
+    auto_start_setting: bool,
     session: Option<Attached>,
     last_revision: u64,
     /// What the last frame showed (references hidden), to skip frames that would look the same.
@@ -288,6 +289,36 @@ impl Recorder {
         self.workbench_open = true;
     }
 
+    /// Every stop path goes through here so the clock can never keep running after Stop.
+    fn stop_recording(&mut self) {
+        if let Some(started) = self.record_started.take()
+            && let Some(s) = &mut self.session
+        {
+            s.state.recording_seconds = s.state.recording_seconds.saturating_add(started.elapsed().as_secs());
+            if let Err(e) = self.save() {
+                self.log(e);
+            }
+        }
+        self.recording = false;
+    }
+
+    /// Apply the export result: clean only on success, and clear the pending flag either way so
+    /// a later export with auto-clean off cannot inherit a stale cleanup.
+    fn finish_export(&mut self) {
+        if !self.cleanup_pending || !self.export.as_ref().is_some_and(|e| lock_status(e).1) {
+            return;
+        }
+        let ok = self.export.as_ref().is_some_and(|e| lock_status(e).2);
+        self.cleanup_pending = false;
+        if ok {
+            self.session = None;
+            self.last_frame = None;
+            self.record_started = None;
+            self.recording = false;
+            self.log(tl!("Frames cleaned after export."));
+        }
+    }
+
     fn log(&mut self, msg: impl Into<String>) {
         let secs = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
         let (h, m, s) = ((secs / 3600) % 24, (secs / 60) % 60, secs % 60);
@@ -314,6 +345,7 @@ impl Recorder {
         let resumed = state.frame_count;
         self.interval_edit = state.interval_seconds as f32;
         self.tag_edit = state.reference_tag.clone();
+        self.auto_start_setting = state.auto_start;
         let bytes = frames_bytes(&folder);
         self.session = Some(Attached { doc: st.doc.id, name, folder, state, bytes });
         self.last_revision = st.revision;
@@ -350,21 +382,26 @@ impl Recorder {
             self.pending_capture = true;
             self.log(tl!("Recording started."));
         } else {
-            if let Some(started) = self.record_started.take()
-                && let Some(s) = &mut self.session
-            {
-                s.state.recording_seconds = s.state.recording_seconds.saturating_add(started.elapsed().as_secs());
-                if let Err(e) = self.save() {
-                    self.log(e);
-                }
-            }
-            self.recording = false;
+            self.stop_recording();
             self.log(tl!("Recording stopped."));
         }
     }
 
     /// Collect a finished frame, then record the latest revision when its quiet period is over.
     fn tick(&mut self, app: &PhotocraftApp, ctx: &egui::Context, force: bool) {
+        // Bank whole seconds while recording so a crash does not lose the session clock.
+        if self.recording && let Some(started) = self.record_started {
+            let secs = started.elapsed().as_secs();
+            if secs >= 1 {
+                if let Some(s) = &mut self.session {
+                    s.state.recording_seconds = s.state.recording_seconds.saturating_add(secs);
+                }
+                self.record_started = Some(started + Duration::from_secs(secs));
+                if let Err(e) = self.save() {
+                    self.log(e);
+                }
+            }
+        }
         if let Some((n, slot)) = &self.capture {
             let done = slot.lock().unwrap_or_else(PoisonError::into_inner).take();
             match done {
@@ -397,7 +434,7 @@ impl Recorder {
         }
         let Some(session) = &self.session else { return };
         let Some(st) = app.session.documents().iter().find(|d| d.doc.id == session.doc) else {
-            self.recording = false;
+            self.stop_recording();
             self.session = None;
             self.log(tl!("The recorded document was closed; recording stopped."));
             return;
@@ -823,7 +860,11 @@ impl ExportOptions {
     }
 
     fn sped_name(&self) -> String {
-        format!("sped_up_{}s.mp4", self.target_seconds.round() as u32)
+        if self.target_seconds < 1.0 {
+            "sped_up_natural.mp4".to_string()
+        } else {
+            format!("sped_up_{}s.mp4", self.target_seconds.round() as u32)
+        }
     }
 }
 
@@ -1008,14 +1049,7 @@ pub fn tick(app: &mut PhotocraftApp, ctx: &egui::Context) {
         }
     }
     r.tick(app, ctx, false);
-    if r.cleanup_pending && r.export.as_ref().is_some_and(|e| { let s = lock_status(e); s.1 && s.2 }) {
-        r.cleanup_pending = false;
-        r.session = None;
-        r.last_frame = None;
-        r.record_started = None;
-        r.recording = false;
-        r.log(tl!("Frames cleaned after export."));
-    }
+    r.finish_export();
     take_pending(&mut r, app, ctx);
     let exporting = r.export.as_ref().is_some_and(|e| !lock_status(e).1);
     // The mini-bar clock advances even when no strokes arrive, so it needs repaints while recording.
@@ -1123,7 +1157,7 @@ pub fn panel(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
         }
         ui.add_space(6.0);
         section_label(ui, tl!("SETTINGS"));
-        let mut auto_start = r.session.as_ref().is_some_and(|s| s.state.auto_start);
+        let mut auto_start = r.auto_start_setting;
         if value_field(ui, &mut r.interval_edit, 0.0..=3600.0, "s", 80.0).changed() {
             settings_changed = true;
         }
@@ -1131,6 +1165,7 @@ pub fn panel(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
             settings_changed = true;
         }
         if ui.checkbox(&mut auto_start, tl!("Record automatically (default: off)")).changed() {
+            r.auto_start_setting = auto_start;
             if let Some(s) = &mut r.session {
                 s.state.auto_start = auto_start;
             }
@@ -1195,7 +1230,7 @@ pub fn panel(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
 
 #[cfg(test)]
 mod ui_tests {
-    use egui::accesskit::Role;
+    use egui::accesskit::{Role, Toggled};
     use egui::vec2;
     use egui_kittest::Harness;
     use egui_kittest::kittest::{NodeT, Queryable};
@@ -1229,6 +1264,25 @@ mod ui_tests {
         let expand = rect("Expand");
         assert!(start.right() <= export.left(), "Start and Export overlap: {start:?} {export:?}");
         assert!(export.right() <= expand.left(), "Export and Expand overlap: {export:?} {expand:?}");
+    }
+
+    #[test]
+    fn auto_start_checkbox_survives_frames_without_a_session() {
+        let mut h = Harness::builder().with_context(app().ctx().clone()).with_size(vec2(292.0, 600.0)).build_ui_state(
+            |ui, app: &mut Box<PhotocraftApp>| crate::timelapse::panel(app, ui),
+            app(),
+        );
+        h.run_steps(2);
+        h.get_by_role_and_label(Role::Button, "Expand").click();
+        h.run_steps(2);
+        let checkbox = h.get_by_role_and_label(Role::CheckBox, "Record automatically (default: off)");
+        checkbox.click();
+        h.run_steps(3);
+        assert!(lock(&Timelapse::handle(h.state())).auto_start_setting, "the toggle must stick without a session");
+        assert_eq!(
+            h.get_by_role_and_label(Role::CheckBox, "Record automatically (default: off)").accesskit_node().toggled(),
+            Some(Toggled::True)
+        );
     }
 
     #[test]
@@ -1404,6 +1458,52 @@ mod tests {
         assert_eq!(jobs[1].1[jobs[1].1.iter().position(|a| a == "-framerate").unwrap() + 1], "30.000");
         assert!(jobs[0].1.contains(&"24".to_string()));
         assert_eq!(jobs[1].0, "sped_up_30s.mp4");
+    }
+
+    fn attached() -> Attached {
+        Attached {
+            doc: photocraft_doc::DocId::fresh(),
+            name: "test.psd".into(),
+            folder: std::env::temp_dir().join(format!("photocraft-tl-stop-{}", std::process::id())),
+            state: SessionFile::fresh(),
+            bytes: 0,
+        }
+    }
+
+    #[test]
+    fn every_stop_path_banks_time_and_clears_the_clock() {
+        let mut r = Recorder::default();
+        let dir = tempfile::tempdir().unwrap();
+        let mut attached = attached();
+        attached.folder = dir.path().to_path_buf();
+        r.session = Some(attached);
+        r.recording = true;
+        r.record_started = Some(Instant::now() - Duration::from_secs(7));
+        r.stop_recording();
+        assert!(!r.recording);
+        assert!(r.record_started.is_none());
+        assert!(r.session.as_ref().unwrap().state.recording_seconds >= 7);
+    }
+
+    #[test]
+    fn a_failed_export_never_inherits_clean_pending() {
+        let mut r = Recorder::default();
+        r.cleanup_pending = true;
+        r.export = Some(Arc::new(Mutex::new(("failed".into(), true, false))));
+        r.finish_export();
+        assert!(!r.cleanup_pending, "the flag must clear even on failure");
+        assert!(r.session.is_none());
+    }
+
+    #[test]
+    fn a_successful_clean_clears_the_session() {
+        let mut r = Recorder::default();
+        r.cleanup_pending = true;
+        r.export = Some(Arc::new(Mutex::new(("done".into(), true, true))));
+        r.session = Some(attached());
+        r.finish_export();
+        assert!(!r.cleanup_pending);
+        assert!(r.session.is_none());
     }
 
     #[test]

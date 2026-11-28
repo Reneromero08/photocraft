@@ -308,9 +308,7 @@ pub(crate) const LEGACY_GROUPS: &[(&str, &[&str])] = &[
     ("properties", &["properties", "adjustments"]),
     ("character", &["character", "paragraph"]),
     ("navigator", &["navigator", "histogram", "info"]),
-    ("history", &["history", "actions", "layerComps"]),
-    #[cfg(not(target_arch = "wasm32"))]
-    ("timelapse", &["timelapse"]),
+    ("history", &["history", "actions", "layerComps", #[cfg(not(target_arch = "wasm32"))] "timelapse"]),
     ("layers", &["layers", "channels", "paths"]),
     ("brushes", &["brushes"]),
 ];
@@ -334,7 +332,7 @@ fn float_rect(id: &str, size: [f32; 2]) -> Rect {
 }
 
 /// The old groups the default expanded column holds, top to bottom; the rest are the column of icons.
-const EXPANDED_GROUPS: [&str; 5] = [#[cfg(not(target_arch = "wasm32"))] "timelapse", "color", "properties", "character", "layers"];
+const EXPANDED_GROUPS: [&str; 4] = ["color", "properties", "character", "layers"];
 
 /// The width of the Start dock's split: the toolbar's dock takes its column's own width.
 const TOOLBAR_DOCK_WIDTH: f32 = 60.0;
@@ -378,7 +376,7 @@ fn preset_panels(name: &str) -> Vec<&'static str> {
         // Color includes Swatches; the Navigator keeps the pixel canvas easy to inspect.
         "Pixel Art" => &["color", "navigator", "layers"],
         "Motion" => &["properties", "layers"],
-        _ => &["color", "properties", "layers", "navigator", "history", "brushes", #[cfg(not(target_arch = "wasm32"))] "timelapse"],
+        _ => &["color", "properties", "layers", "navigator", "history", "brushes"],
     };
     let mut shown: Vec<&'static str> = vec![TOOLBAR];
     shown.extend(LEGACY_GROUPS.iter().filter(|(key, _)| groups.contains(key)).flat_map(|(_, panels)| panels.iter().copied()));

@@ -50,8 +50,8 @@ approved direction is **v6 — research-backed export settings**; earlier versio
 **Verification**
 - Headless `egui_kittest` tests render the mini bar at a 292 px dock width and assert the three
   buttons do not overlap, and that a workbench edit survives subsequent frames without a session.
-- Real app run under Xvfb with a saved document: panel visible at the top of the expanded side
-  dock; Start → stroke → Stop produced frames and a `session.json` carrying all export fields;
+- Real app run under Xvfb with a saved document: panel registered in the dock (History group,
+  draggable to a side dock); Start → stroke → Stop produced frames and a `session.json` carrying all export fields;
   typing `45` into Target length persisted across frames; Expand and scrolling reached all
   settings with the mini bar still pinned.
 
@@ -70,6 +70,14 @@ approved direction is **v6 — research-backed export settings**; earlier versio
 - The final-frame hold is now a third concatenated input of the finished frame: `tpad` after
   `concat` silently emitted no frames. Verified: 4 frames at 24 fps + 1 s preview + 2 s hold
   exported as ~3.1 s MP4s, not 30 s.
+- More edge cases closed: every stop path (including the document being closed) banks elapsed
+  time and clears the clock; whole seconds are persisted while recording so a crash does not lose
+  the timer; a failed export no longer leaves a stale auto-clean pending; the auto-start toggle is
+  owned by the recorder so it does not snap back before a session exists; natural mode under one
+  second names its clip `sped_up_natural.mp4` instead of `sped_up_0s.mp4`.
+- The panel stays in the History dock group rather than adding a fifth expanded column: adding that
+  column changed the default workspace enough to break unrelated Layers-panel tests, so the panel
+  remains dockable/draggable without altering the built-in layout.
 
 ---
 
