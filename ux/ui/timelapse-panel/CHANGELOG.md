@@ -79,7 +79,21 @@ approved direction is **v6 — research-backed export settings**; earlier versio
   column changed the default workspace enough to break unrelated Layers-panel tests, so the panel
   remains dockable/draggable without altering the built-in layout.
 
-### v6.1 — sketch-driven cleanup (current)
+### v7 — minimal panel, one Settings menu (current)
+- The panel is now only a mini bar: row 1 shows the state dot, document icon + truncated name and
+  the error badge; row 2 shows frames, size and clip time with icons; row 3 has Start/Stop, the
+  shared Export/Watch slot, an icon-only frames-folder button and an icon-only Settings button.
+- Expand/Collapse and the panel's settings section are gone. Every setting lives in the external
+  window, now simply called **Settings**.
+- The mini clock is **clip length**, not painting time: full/both mode shows `frames ÷ playback FPS`,
+  sped-only mode shows the chosen target. It updates as soon as playback FPS or output mode changes.
+  Wall-clock and idle-pause state were removed entirely.
+- `Watch` replaced `Export` after a successful render; pressing Start flips it back. Export and Watch
+  are no longer duplicated inside Settings.
+- Settings shows Output above the playback controls and hides Length when Output is Full clip only,
+  since length has no effect on a full-clip render.
+
+### v6.1 — sketch-driven cleanup (superseded)
 - The mini-bar clock now measures **painting time**, not recording wall time: it pauses after three
   quiet seconds and resumes on the next edit. Verified over the control channel: `elapsed: 4` both
   6 s and 12 s after the last stroke.
