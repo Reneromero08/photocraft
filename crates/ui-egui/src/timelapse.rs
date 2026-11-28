@@ -62,12 +62,17 @@ struct SessionFile {
     interval_seconds: u32,
     #[serde(default = "default_tag")]
     reference_tag: String,
+    /// Seconds actually spent recording, summed across start/stop cycles. Drives the mini-bar clock.
+    #[serde(default)]
+    recording_seconds: u64,
     #[serde(default = "default_resolution")]
     export_resolution: String,
     #[serde(default = "default_target_seconds")]
     target_seconds: f32,
     #[serde(default = "default_playback_fps")]
     playback_fps: u32,
+    #[serde(default = "default_length_mode")]
+    length_mode: String,
     #[serde(default = "default_hold_seconds")]
     hold_seconds: f32,
     #[serde(default = "default_preview_seconds")]
@@ -104,6 +109,12 @@ fn default_playback_fps() -> u32 {
     24
 }
 
+/// Krita and Fresco just play the captured frames at the playback FPS; a target length is an
+/// explicit speed-up, never a stretch. Natural is therefore the default.
+fn default_length_mode() -> String {
+    "natural".into()
+}
+
 /// Krita and PSFlow both hold the finished piece for a couple of seconds at the end.
 fn default_hold_seconds() -> f32 {
     2.0
@@ -127,9 +138,11 @@ impl SessionFile {
             frame_count: 0,
             interval_seconds: default_interval(),
             reference_tag: default_tag(),
+            recording_seconds: 0,
             export_resolution: default_resolution(),
             target_seconds: default_target_seconds(),
             playback_fps: default_playback_fps(),
+            length_mode: default_length_mode(),
             hold_seconds: default_hold_seconds(),
             preview_seconds: default_preview_seconds(),
             quality: default_quality(),
@@ -175,6 +188,8 @@ struct Recorder {
     /// The document whose saved session we last checked for the opt-in auto-start setting.
     auto_start_checked: Option<DocId>,
     recording: bool,
+    /// Start of the current recording stretch; `None` while stopped.
+    record_started: Option<Instant>,
     session: Option<Attached>,
     last_revision: u64,
     /// What the last frame showed (references hidden), to skip frames that would look the same.
@@ -231,6 +246,7 @@ fn lock(r: &Mutex<Recorder>) -> std::sync::MutexGuard<'_, Recorder> {
 #[derive(Clone)]
 struct WorkbenchSettings {
     resolution: String,
+    length_mode: String,
     target: f32,
     fps: u32,
     hold: f32,
@@ -243,6 +259,7 @@ impl Default for WorkbenchSettings {
     fn default() -> Self {
         Self {
             resolution: default_resolution(),
+            length_mode: default_length_mode(),
             target: default_target_seconds(),
             fps: default_playback_fps(),
             hold: default_hold_seconds(),
@@ -259,6 +276,7 @@ impl Recorder {
         if let Some(s) = &self.session {
             self.wb = WorkbenchSettings {
                 resolution: s.state.export_resolution.clone(),
+                length_mode: s.state.length_mode.clone(),
                 target: s.state.target_seconds,
                 fps: s.state.playback_fps,
                 hold: s.state.hold_seconds,
@@ -301,6 +319,7 @@ impl Recorder {
         self.last_revision = st.revision;
         self.last_frame = None;
         self.last_capture = None;
+        self.record_started = None;
         self.save()?;
         self.log(if resumed > 0 {
             crate::i18n::fmt(tl!("Resumed session: {count} frame(s) already captured."), &[("count", &resumed.to_string())])
@@ -326,10 +345,19 @@ impl Recorder {
                 return;
             }
             self.recording = true;
+            self.record_started = Some(Instant::now());
             // The first frame shows where the session (re)starts.
             self.pending_capture = true;
             self.log(tl!("Recording started."));
         } else {
+            if let Some(started) = self.record_started.take()
+                && let Some(s) = &mut self.session
+            {
+                s.state.recording_seconds = s.state.recording_seconds.saturating_add(started.elapsed().as_secs());
+                if let Err(e) = self.save() {
+                    self.log(e);
+                }
+            }
             self.recording = false;
             self.log(tl!("Recording stopped."));
         }
@@ -418,6 +446,7 @@ impl Recorder {
     fn overlay_windows(&mut self, app: &PhotocraftApp, ctx: &egui::Context) {
         if self.workbench_open {
             let mut resolution = self.wb.resolution.clone();
+            let mut length_mode = self.wb.length_mode.clone();
             let mut target = self.wb.target;
             let mut fps = self.wb.fps;
             let mut hold = self.wb.hold;
@@ -452,10 +481,41 @@ impl Recorder {
                         }
                     }
                 });
-                ui.horizontal(|ui| {
-                    ui.label(tl!("Target length"));
-                    if ui.add(DragValue::new(&mut target).range(1.0..=3600.0).suffix("s")).changed() { changed = true; }
+                let mode_label = match length_mode.as_str() {
+                    "natural" => tl!("Natural — frames at playback FPS"),
+                    "15" => tl!("15 s"),
+                    "30" => tl!("30 s"),
+                    "60" => tl!("60 s"),
+                    _ => tl!("Custom length"),
+                };
+                egui::ComboBox::from_label(tl!("Length")).selected_text(mode_label).show_ui(ui, |ui| {
+                    for (id, label) in [
+                        ("natural", tl!("Natural — frames at playback FPS")),
+                        ("15", tl!("15 s")),
+                        ("30", tl!("30 s")),
+                        ("60", tl!("60 s")),
+                        ("custom", tl!("Custom length")),
+                    ] {
+                        if ui.selectable_value(&mut length_mode, id.to_string(), label).changed() {
+                            if let Ok(seconds) = id.parse::<f32>() {
+                                target = seconds;
+                            }
+                            changed = true;
+                        }
+                    }
                 });
+                if length_mode != "natural" && length_mode != "15" && length_mode != "30" && length_mode != "60" {
+                    ui.horizontal(|ui| {
+                        ui.label(tl!("Target length"));
+                        if ui.add(DragValue::new(&mut target).range(1.0..=3600.0).suffix("s")).changed() { changed = true; }
+                    });
+                }
+                let rate = (f64::from(frames.max(1)) / f64::from(target.max(0.1))).max(f64::from(fps.max(1)));
+                ui.label(RichText::new(crate::i18n::fmt(tl!("{frames} frames at {rate} fps, about {seconds} s"), &[
+                    ("frames", &frames.to_string()),
+                    ("rate", &format!("{rate:.2}")),
+                    ("seconds", &format!("{:.1}", f64::from(frames) / rate)),
+                ])).size(11.0));
                 ui.horizontal(|ui| {
                     ui.label(tl!("Playback FPS"));
                     if ui.add(DragValue::new(&mut fps).range(1..=60)).changed() { changed = true; }
@@ -491,6 +551,7 @@ impl Recorder {
             if changed {
                 self.wb = WorkbenchSettings {
                     resolution: resolution.clone(),
+                    length_mode: length_mode.clone(),
                     target: target.max(0.1),
                     fps: fps.max(1),
                     hold: hold.max(0.0),
@@ -500,6 +561,7 @@ impl Recorder {
                 };
                 if let Some(s) = &mut self.session {
                     s.state.export_resolution = resolution;
+                    s.state.length_mode = length_mode;
                     s.state.target_seconds = target.max(0.1);
                     s.state.playback_fps = fps.max(1);
                     s.state.hold_seconds = hold.max(0.0);
@@ -565,7 +627,12 @@ impl Recorder {
             width: w,
             height: h,
             playback_fps: state.playback_fps.max(1),
-            target_seconds: state.target_seconds.max(0.1),
+            // Natural mode plays each frame once at the playback FPS — no duplicated frames.
+            target_seconds: if state.length_mode == "natural" {
+                frames as f32 / state.playback_fps.max(1) as f32
+            } else {
+                state.target_seconds.max(0.1)
+            },
             hold_seconds: state.hold_seconds.max(0.0),
             preview_seconds: state.preview_seconds.max(0.0),
             crf: if state.quality == "high" { 18 } else { 23 },
@@ -766,7 +833,9 @@ fn ffmpeg_jobs(opts: ExportOptions) -> Vec<(String, Vec<String>)> {
     let fit = format!("scale={}:{}:force_original_aspect_ratio=decrease,pad={}:{}:(ow-iw)/2:(oh-ih)/2:white,setsar=1", opts.width, opts.height, opts.width, opts.height);
     let hold = opts.hold_seconds.max(0.0);
     let preview = opts.preview_seconds.max(0.0);
-    let sped_rate = (f64::from(opts.frames) / f64::from(opts.target_seconds.max(0.1))).max(0.1);
+    // Never play slower than the playback FPS: that would duplicate frames and stretch a short
+    // drawing into a long, choppy slideshow. A target length can only speed the frames up.
+    let sped_rate = (f64::from(opts.frames) / f64::from(opts.target_seconds.max(0.1))).max(f64::from(opts.playback_fps));
     let playback = opts.playback_fps.max(1).to_string();
     let preview_len = format!("{preview:.3}");
     let hold_len = format!("{hold:.3}");
@@ -774,15 +843,32 @@ fn ffmpeg_jobs(opts: ExportOptions) -> Vec<(String, Vec<String>)> {
     let job = |rate: String, pts_rate: f64, extra: Vec<String>, out: &str| {
         let mut args: Vec<String> = ["-y", "-hide_banner", "-loglevel", "error", "-framerate", &rate]
             .iter().map(|s| s.to_string()).collect();
+        let mut next_input = 0;
         if preview > 0.0 {
             args.extend(["-loop", "1", "-framerate", &playback, "-t", &preview_len, "-i", &last].iter().map(|s| s.to_string()));
+            next_input += 1;
         }
+        let main = next_input;
         args.extend(["-i", "frame_%06d.jpg"].iter().map(|s| s.to_string()));
+        next_input += 1;
+        // `tpad` after `concat` silently emits no extra frames, so the hold is a third explicit
+        // input of the same finished frame. Verified: 2 frames + 1 s preview + 2 s hold = 74 frames.
+        let tail = (preview > 0.0 && hold > 0.0).then_some(next_input);
+        if tail.is_some() {
+            args.extend(["-loop", "1", "-framerate", &playback, "-t", &hold_len, "-i", &last].iter().map(|s| s.to_string()));
+        }
         if preview > 0.0 {
-            // Both streams need explicit, uniform timestamps: a looped image's PTS makes concat
-            // and tpad miscompute the duration otherwise.
+            // Every stream needs explicit, uniform timestamps: a looped image's PTS makes concat
+            // miscompute the duration otherwise.
             let pts = format!("N/({pts_rate:.3}*TB)");
-            let complex = format!("[0:v]setpts={pts}[prev];[1:v]setpts={pts}[main];[prev][main]concat=n=2:v=1:a=0,tpad=stop_mode=clone:stop_duration={hold_len},{fit}[v]");
+            let mut graph = format!("[0:v]setpts={pts}[prev];[{main}:v]setpts={pts}[main];");
+            let (join, count) = if let Some(tail) = tail {
+                graph.push_str(&format!("[{tail}:v]setpts={pts}[tail];"));
+                ("[prev][main][tail]", 3)
+            } else {
+                ("[prev][main]", 2)
+            };
+            let complex = format!("{graph}{join}concat=n={count}:v=1:a=0,{fit}[v]");
             args.extend(["-filter_complex", &complex, "-map", "[v]"].iter().map(|s| s.to_string()));
         } else {
             let vf = if hold > 0.0 { format!("{fit},tpad=stop_mode=clone:stop_duration={hold_len}") } else { fit.clone() };
@@ -926,12 +1012,14 @@ pub fn tick(app: &mut PhotocraftApp, ctx: &egui::Context) {
         r.cleanup_pending = false;
         r.session = None;
         r.last_frame = None;
+        r.record_started = None;
         r.recording = false;
         r.log(tl!("Frames cleaned after export."));
     }
     take_pending(&mut r, app, ctx);
     let exporting = r.export.as_ref().is_some_and(|e| !lock_status(e).1);
-    if exporting || r.capture.is_some() || r.pending_capture {
+    // The mini-bar clock advances even when no strokes arrive, so it needs repaints while recording.
+    if exporting || r.recording || r.capture.is_some() || r.pending_capture {
         ctx.request_repaint_after(Duration::from_millis(250));
     }
     r.overlay_windows(app, ctx);
@@ -977,9 +1065,9 @@ pub fn panel(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     let mut workbench = false;
     let mut settings_changed = false;
     let (name, frames, bytes) = r.session.as_ref().map_or((tl!("no session").to_string(), 0, 0), |s| (s.name.clone(), s.state.frame_count, s.bytes));
-    let elapsed = r.session.as_ref().and_then(|s| s.state.created_at.parse::<u64>().ok()).map_or(0, |created| {
-        SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs().saturating_sub(created)
-    });
+    // The clock accumulates only while recording; it stops with the Stop button.
+    let elapsed = r.session.as_ref().map_or(0, |s| s.state.recording_seconds)
+        + r.record_started.map_or(0, |started| started.elapsed().as_secs());
     let exporting = r.export.as_ref().is_some_and(|e| !lock_status(e).1);
     let errors = r.log.iter().filter(|line| line.contains("failed") || line.contains("Could not") || line.contains("Cannot")).count();
     let status = if r.capture.is_some() { tl!("capturing…") } else if r.recording { tl!("recording") } else { tl!("stopped") };
@@ -1159,7 +1247,7 @@ mod ui_tests {
         lock(&Timelapse::handle(h.state())).wb.target = 45.0;
         h.run_steps(4);
         assert_eq!(lock(&Timelapse::handle(h.state())).wb.target, 45.0, "an edit must not snap back");
-        h.query_all_by_label("Target length").next().unwrap_or_else(|| panic!("workbench has no Target length field"));
+        h.query_all_by_label("Length").next().unwrap_or_else(|| panic!("workbench has no Length selector"));
     }
 }
 
@@ -1295,6 +1383,8 @@ mod tests {
         assert_eq!(s.hold_seconds, 2.0);
         assert_eq!(s.preview_seconds, 1.0);
         assert_eq!(s.quality, "standard");
+        assert_eq!(s.length_mode, "natural");
+        assert_eq!(s.recording_seconds, 0);
         assert!(!s.auto_clean);
     }
 
@@ -1317,6 +1407,24 @@ mod tests {
     }
 
     #[test]
+    fn a_short_session_is_not_stretched_to_the_target_length() {
+        // 12 frames at 24 fps is half a second. A 30 s target must not slow it to 0.4 fps and
+        // duplicate every frame; the clip stays natural-length.
+        let opts = ExportOptions {
+            frames: 12,
+            width: 640,
+            height: 640,
+            playback_fps: 24,
+            target_seconds: 30.0,
+            hold_seconds: 0.0,
+            preview_seconds: 0.0,
+            crf: 23,
+        };
+        let jobs = ffmpeg_jobs(opts);
+        assert_eq!(jobs[1].1[jobs[1].1.iter().position(|a| a == "-framerate").unwrap() + 1], "24.000");
+    }
+
+    #[test]
     fn preview_and_hold_are_rendered_by_ffmpeg() {
         let opts = ExportOptions {
             frames: 12,
@@ -1331,8 +1439,8 @@ mod tests {
         let jobs = ffmpeg_jobs(opts);
         let full = &jobs[0].1;
         assert!(full.iter().any(|a| a == "frame_000012.jpg"), "preview is the finished frame");
-        assert!(full.iter().any(|a| a.contains("concat=n=2")), "preview is prepended");
-        assert!(full.iter().any(|a| a.contains("stop_duration=2.000")), "final frame is held");
+        assert!(full.iter().any(|a| a.contains("concat=n=3")), "preview, frames and hold are concatenated");
+        assert_eq!(full.iter().filter(|a| **a == "frame_000012.jpg").count(), 2, "the finished frame is both preview and hold");
         assert!(full.iter().any(|a| a == "18"), "high quality uses CRF 18");
     }
 }

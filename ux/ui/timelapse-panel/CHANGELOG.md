@@ -51,9 +51,25 @@ approved direction is **v6 — research-backed export settings**; earlier versio
 - Headless `egui_kittest` tests render the mini bar at a 292 px dock width and assert the three
   buttons do not overlap, and that a workbench edit survives subsequent frames without a session.
 - Real app run under Xvfb with a saved document: panel visible at the top of the expanded side
-  dock; Start → stroke → Stop produced `frame_000001.jpg` and a `session.json` carrying all export
-  fields; typing `45` into Target length persisted across frames; Expand and scrolling reached all
+  dock; Start → stroke → Stop produced frames and a `session.json` carrying all export fields;
+  typing `45` into Target length persisted across frames; Expand and scrolling reached all
   settings with the mini bar still pinned.
+
+### Timer and length corrections
+- The mini-bar clock now accumulates **recording time only** (`recordingSeconds` in `session.json`)
+  and freezes on Stop. It was previously computed from session creation, so it kept running while
+  stopped; repaints are now requested while recording so it also ticks while idle.
+- **Target length can only speed frames up**, never stretch them: the export rate is
+  `max(playbackFPS, frames/target)`. Default length mode is **Natural — frames at playback FPS**
+  (Krita/Fresco behavior); 15/30/60 s and Custom remain explicit speed presets. This avoids
+  duplicating every frame of a short drawing into a long, choppy clip.
+- Research: Krita's Export dialog exposes Input FPS and Video FPS with duration `frames / inputFPS`
+  and warns that few frames + high FPS makes a tiny video; Adobe Fresco exports the captured frames
+  and sends them to Premiere to adjust duration; PixelRec Ultra offers 15/30/60 s or full length
+  with explicit 0.25×–8× timeline speed edits. None silently stretches a short session.
+- The final-frame hold is now a third concatenated input of the finished frame: `tpad` after
+  `concat` silently emitted no frames. Verified: 4 frames at 24 fps + 1 s preview + 2 s hold
+  exported as ~3.1 s MP4s, not 30 s.
 
 ---
 
