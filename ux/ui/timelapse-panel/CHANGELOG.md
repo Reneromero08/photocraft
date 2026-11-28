@@ -44,7 +44,16 @@ approved direction is **v6 — research-backed export settings**; earlier versio
 - `ffmpeg_jobs()` builds two H.264 jobs with explicit `setpts`, `concat`, `tpad` for the preview
   and final-frame hold, and CRF from the quality setting.
 - The panel is now a registered dock panel; the mini bar is pinned at the top, Export is on it,
-  and the external workbench/dev overlay are separate windows.
+  and the external workbench/dev overlay are separate windows. The mini bar uses the app's SVG
+  icon buttons (play/pause, image, chevron, warning), not missing Unicode glyphs.
+
+**Verification**
+- Headless `egui_kittest` tests render the mini bar at a 292 px dock width and assert the three
+  buttons do not overlap, and that a workbench edit survives subsequent frames without a session.
+- Real app run under Xvfb with a saved document: panel visible at the top of the expanded side
+  dock; Start → stroke → Stop produced `frame_000001.jpg` and a `session.json` carrying all export
+  fields; typing `45` into Target length persisted across frames; Expand and scrolling reached all
+  settings with the mini bar still pinned.
 
 ---
 

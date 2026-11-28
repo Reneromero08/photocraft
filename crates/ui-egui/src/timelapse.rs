@@ -27,6 +27,11 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use craft::behavior::IconId;
+use craft::theme::variant::Tone;
+use craft::ui::contract::Show as _;
+use craft::ui::display::Icon;
+use craft::ui::primitives::IconSpec;
 use egui::RichText;
 use egui::{Button, DragValue, TextEdit, Window};
 use photocraft_doc::{DocId, Document, Layer, LayerContent};
@@ -165,6 +170,8 @@ struct Recorder {
     expanded: bool,
     workbench_open: bool,
     dev_open: bool,
+    /// Editable export settings, owned by the workbench rather than re-read each frame.
+    wb: WorkbenchSettings,
     /// The document whose saved session we last checked for the opt-in auto-start setting.
     auto_start_checked: Option<DocId>,
     recording: bool,
@@ -219,7 +226,50 @@ fn lock(r: &Mutex<Recorder>) -> std::sync::MutexGuard<'_, Recorder> {
     r.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// The workbench's own editable copy of the export settings. It must not be re-read from the
+/// session every frame: before the first capture there is no session, and edits would snap back.
+#[derive(Clone)]
+struct WorkbenchSettings {
+    resolution: String,
+    target: f32,
+    fps: u32,
+    hold: f32,
+    preview: f32,
+    quality: String,
+    auto_clean: bool,
+}
+
+impl Default for WorkbenchSettings {
+    fn default() -> Self {
+        Self {
+            resolution: default_resolution(),
+            target: default_target_seconds(),
+            fps: default_playback_fps(),
+            hold: default_hold_seconds(),
+            preview: default_preview_seconds(),
+            quality: default_quality(),
+            auto_clean: false,
+        }
+    }
+}
+
 impl Recorder {
+    /// Open the workbench, seeded from the session only once, at open time.
+    fn open_workbench(&mut self) {
+        if let Some(s) = &self.session {
+            self.wb = WorkbenchSettings {
+                resolution: s.state.export_resolution.clone(),
+                target: s.state.target_seconds,
+                fps: s.state.playback_fps,
+                hold: s.state.hold_seconds,
+                preview: s.state.preview_seconds,
+                quality: s.state.quality.clone(),
+                auto_clean: s.state.auto_clean,
+            };
+        }
+        self.workbench_open = true;
+    }
+
     fn log(&mut self, msg: impl Into<String>) {
         let secs = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
         let (h, m, s) = ((secs / 3600) % 24, (secs / 60) % 60, secs % 60);
@@ -367,13 +417,13 @@ impl Recorder {
     /// the workbench is opened from Window › Export Video… or the mini bar, the overlay by Ctrl+Shift+L.
     fn overlay_windows(&mut self, app: &PhotocraftApp, ctx: &egui::Context) {
         if self.workbench_open {
-            let mut resolution = self.session.as_ref().map_or_else(default_resolution, |s| s.state.export_resolution.clone());
-            let mut target = self.session.as_ref().map_or_else(default_target_seconds, |s| s.state.target_seconds);
-            let mut fps = self.session.as_ref().map_or_else(default_playback_fps, |s| s.state.playback_fps);
-            let mut hold = self.session.as_ref().map_or_else(default_hold_seconds, |s| s.state.hold_seconds);
-            let mut preview = self.session.as_ref().map_or_else(default_preview_seconds, |s| s.state.preview_seconds);
-            let mut quality = self.session.as_ref().map_or_else(default_quality, |s| s.state.quality.clone());
-            let mut clean = self.session.as_ref().is_some_and(|s| s.state.auto_clean);
+            let mut resolution = self.wb.resolution.clone();
+            let mut target = self.wb.target;
+            let mut fps = self.wb.fps;
+            let mut hold = self.wb.hold;
+            let mut preview = self.wb.preview;
+            let mut quality = self.wb.quality.clone();
+            let mut clean = self.wb.auto_clean;
             let frames = self.session.as_ref().map_or(0, |s| s.state.frame_count);
             let bytes = self.session.as_ref().map_or(0, |s| s.bytes);
             let exporting = self.export.as_ref().is_some_and(|e| !lock_status(e).1);
@@ -439,6 +489,15 @@ impl Recorder {
                 });
             });
             if changed {
+                self.wb = WorkbenchSettings {
+                    resolution: resolution.clone(),
+                    target: target.max(0.1),
+                    fps: fps.max(1),
+                    hold: hold.max(0.0),
+                    preview: preview.max(0.0),
+                    quality: quality.clone(),
+                    auto_clean: clean,
+                };
                 if let Some(s) = &mut self.session {
                     s.state.export_resolution = resolution;
                     s.state.target_seconds = target.max(0.1);
@@ -801,7 +860,7 @@ pub fn menu(app: &mut PhotocraftApp, id: &str, params: &Value) -> Option<Result<
     }
     let handle = Timelapse::handle(app);
     if id == "timelapse.exportWorkbench" {
-        lock(&handle).workbench_open = true;
+        lock(&handle).open_workbench();
         return Some(Ok(json!({"open": true})));
     }
     if id == "timelapse.devOverlay" {
@@ -925,29 +984,43 @@ pub fn panel(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     let errors = r.log.iter().filter(|line| line.contains("failed") || line.contains("Could not") || line.contains("Cannot")).count();
     let status = if r.capture.is_some() { tl!("capturing…") } else if r.recording { tl!("recording") } else { tl!("stopped") };
 
-    // Pinned mini bar: status, frames, time, error badge, then the three actions.
-    ui.horizontal(|ui| {
-        ui.label(RichText::new(format!("● {status} — {frames} · {}", clock(elapsed))).color(if r.recording { egui::Color32::from_rgb(120, 220, 120) } else { t.text_dim }));
-        if errors > 0 && ui.button(RichText::new(format!("⚠ {errors}")).color(egui::Color32::RED)).clicked() {
-            r.dev_open = true;
-        }
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.button(if r.expanded { tl!("Collapse ▴") } else { tl!("Expand ▾") }).clicked() {
-                toggle_expand = true;
+    // Pinned mini bar. Two rows: the status line gets the full width, and the buttons use the
+    // app's icon buttons (a single right-to-left row overlaps in a narrow dock panel).
+    ui.vertical(|ui| {
+        ui.horizontal(|ui| {
+            Icon::new(IconSpec::svg(IconId::new(if r.recording { "circle_filled" } else { "circle" })))
+                .tone(if r.recording { Tone::Bad } else { Tone::Neutral })
+                .show(ui);
+            ui.label(RichText::new(format!("{status} · {frames} · {}", clock(elapsed))).color(t.text_dim));
+            if errors > 0
+                && craft::ui::buttons::Button::new(format!("{errors}"))
+                    .icon(IconSpec::svg(IconId::new("warning")))
+                    .show(ui)
+                    .clicked()
+            {
+                r.dev_open = true;
+            }
+        });
+        ui.horizontal(|ui| {
+            let (label, painted, icon) = if r.recording { (tl!("Stop"), tl!("Stop"), "pause") } else { (tl!("Start Recording"), tl!("Start"), "play") };
+            if craft::ui::buttons::Button::new(label).painted(painted).icon(IconSpec::svg(IconId::new(icon))).show(ui).clicked() {
+                toggle = true;
             }
             ui.add_enabled_ui(!exporting && frames >= 2, |ui| {
-                if ui.button(tl!("Export ▸")).clicked() {
+                if craft::ui::buttons::Button::new(tl!("Export")).icon(IconSpec::svg(IconId::new("image"))).show(ui).clicked() {
                     export = true;
                 }
             });
-            if ui.button(if r.recording { tl!("Stop") } else { tl!("Start Recording") }).clicked() {
-                toggle = true;
+            let (label, icon) = if r.expanded { (tl!("Collapse"), "chevron_up") } else { (tl!("Expand"), "chevron_down") };
+            if craft::ui::buttons::Button::new(label).icon(IconSpec::svg(IconId::new(icon))).show(ui).clicked() {
+                toggle_expand = true;
             }
         });
     });
 
     if r.expanded {
         ui.separator();
+        egui::ScrollArea::vertical().auto_shrink([false, true]).show(ui, |ui| {
         let row = |ui: &mut egui::Ui, label: &str, value: String| {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(label).color(t.text_dim));
@@ -989,6 +1062,7 @@ pub fn panel(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
                 reveal = true;
             }
         });
+        });
     }
 
     if toggle_expand {
@@ -1028,6 +1102,64 @@ pub fn panel(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
         if let Some(Err(e)) = opened {
             r.log(crate::i18n::fmt(tl!("Could not open the folder: {error}"), &[("error", &e)]));
         }
+    }
+}
+
+#[cfg(test)]
+mod ui_tests {
+    use egui::accesskit::Role;
+    use egui::vec2;
+    use egui_kittest::Harness;
+    use egui_kittest::kittest::{NodeT, Queryable};
+    use serde_json::json;
+
+    use super::*;
+
+    fn app() -> Box<PhotocraftApp> {
+        let app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        crate::theme::install_fonts(app.ctx());
+        crate::icons::register();
+        egui_extras::install_image_loaders(app.ctx());
+        app
+    }
+
+    #[test]
+    fn mini_bar_buttons_do_not_overlap_at_dock_width() {
+        let mut h = Harness::builder().with_context(app().ctx().clone()).with_size(vec2(292.0, 160.0)).build_ui_state(
+            |ui, app: &mut Box<PhotocraftApp>| crate::timelapse::panel(app, ui),
+            app(),
+        );
+        h.run_steps(3);
+        let rect = |label: &str| {
+            h.query_all_by_role(Role::Button)
+                .find(|n| n.accesskit_node().label().as_deref() == Some(label))
+                .unwrap_or_else(|| panic!("no button {label:?}"))
+                .rect()
+        };
+        let start = rect("Start Recording");
+        let export = rect("Export");
+        let expand = rect("Expand");
+        assert!(start.right() <= export.left(), "Start and Export overlap: {start:?} {export:?}");
+        assert!(export.right() <= expand.left(), "Export and Expand overlap: {export:?} {expand:?}");
+    }
+
+    #[test]
+    fn workbench_numbers_survive_frames_without_a_session() {
+        let mut h = Harness::builder().with_context(app().ctx().clone()).with_size(vec2(900.0, 700.0)).build_ui_state(
+            |ui, app: &mut Box<PhotocraftApp>| {
+                let ctx = ui.ctx().clone();
+                crate::timelapse::tick(app, &ctx);
+                crate::timelapse::panel(app, ui);
+            },
+            app(),
+        );
+        h.run_steps(2);
+        menu(h.state_mut(), "timelapse.exportWorkbench", &json!({})).unwrap().unwrap();
+        h.run_steps(2);
+        lock(&Timelapse::handle(h.state())).wb.target = 45.0;
+        h.run_steps(4);
+        assert_eq!(lock(&Timelapse::handle(h.state())).wb.target, 45.0, "an edit must not snap back");
+        h.query_all_by_label("Target length").next().unwrap_or_else(|| panic!("workbench has no Target length field"));
     }
 }
 
