@@ -488,7 +488,7 @@ impl Recorder {
 
     /// The external export workbench and the developer-only log overlay. Neither is a panel body:
     /// the workbench is opened from Window › Export Video… or the mini bar, the overlay by Ctrl+Shift+L.
-    fn overlay_windows(&mut self, app: &PhotocraftApp, ctx: &egui::Context) {
+    fn overlay_windows(&mut self, _app: &PhotocraftApp, ctx: &egui::Context) {
         if self.workbench_open {
             let mut interval = self.interval_edit;
             let mut tag = self.tag_edit.clone();
@@ -503,20 +503,11 @@ impl Recorder {
             let mut clean = self.wb.auto_clean;
             let mut open_after = self.wb.open_after_export;
             let mut output_mode = self.wb.output_mode.clone();
-            let frames = self.session.as_ref().map_or(0, |s| s.state.frame_count);
-            let bytes = self.session.as_ref().map_or(0, |s| s.bytes);
-            let size = self.session.as_ref().and_then(|s| app.session.documents().iter().find(|d| d.doc.id == s.doc)).map(|d| d.doc.bounds()).map(|b| (b.width().max(1), b.height().max(1)));
-            let (w, h) = size.map(|s| video_size(s, &resolution)).unwrap_or((0, 0));
             let mut changed = false;
             let mut clean_now = false;
             Window::new(tl!("Settings")).open(&mut self.workbench_open).resizable(false).default_width(340.0).show(ctx, |ui| {
-                ui.label(RichText::new(tl!("Settings")).strong());
-                ui.separator();
-                ui.label(RichText::new(crate::i18n::fmt(tl!("Frames: {frames} · {w}×{h} · estimated {size}"), &[
-                    ("frames", &frames.to_string()), ("w", &w.to_string()), ("h", &h.to_string()), ("size", &human_size(bytes)),
-                ])).size(11.0));
-                ui.add_space(4.0);
                 ui.label(RichText::new(tl!("RECORDING")).strong());
+                ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     ui.label(tl!("Interval"));
                     let field = ui.push_id("timelapse-interval", |ui| ui.add(DragValue::new(&mut interval).range(0.0..=3600.0).suffix("s")));
@@ -527,7 +518,7 @@ impl Recorder {
                     let field = ui.push_id("timelapse-ref-tag", |ui| ui.add(TextEdit::singleline(&mut tag).hint_text("REF_").desired_width(140.0)));
                     if field.inner.on_hover_text(tl!("Layers or groups starting with this prefix are hidden in every frame.")).changed() { changed = true; }
                 });
-                if ui.checkbox(&mut auto_start, tl!("Record automatically (default: off)")).on_hover_text(tl!("Start recording when a saved document is opened. Off by default.")).changed() {
+                if ui.checkbox(&mut auto_start, tl!("Record automatically")).on_hover_text(tl!("Start recording when a saved document is opened. Off by default.")).changed() {
                     changed = true;
                 }
                 ui.separator();
@@ -579,12 +570,6 @@ impl Recorder {
                         if ui.add(DragValue::new(&mut target).range(1.0..=3600.0).suffix("s")).changed() { changed = true; }
                     });
                 }
-                let rate = (f64::from(frames.max(1)) / f64::from(target.max(0.1))).max(f64::from(fps.max(1)));
-                ui.label(RichText::new(crate::i18n::fmt(tl!("{frames} frames at {rate} fps, about {seconds} s"), &[
-                    ("frames", &frames.to_string()),
-                    ("rate", &format!("{rate:.2}")),
-                    ("seconds", &format!("{:.1}", f64::from(frames) / rate)),
-                ])).size(11.0));
                 }
                 ui.horizontal(|ui| {
                     ui.label(tl!("Playback FPS"));
@@ -603,10 +588,10 @@ impl Recorder {
                     if ui.selectable_value(&mut quality, "standard".to_string(), tl!("Standard")).changed() { changed = true; }
                     if ui.selectable_value(&mut quality, "high".to_string(), tl!("High")).changed() { changed = true; }
                 }).response.on_hover_text(tl!("H.264 quality: Standard is smaller, High keeps fine lines and gradients."));
-                if ui.checkbox(&mut open_after, tl!("Open video after export (default: off)")).on_hover_text(tl!("Launch the finished MP4 in the system video player when rendering completes.")).changed() {
+                if ui.checkbox(&mut open_after, tl!("Open video after export")).on_hover_text(tl!("Launch the finished MP4 in the system video player when rendering completes.")).changed() {
                     changed = true;
                 }
-                if ui.checkbox(&mut clean, tl!("Auto-clean frames after export (default: off)")).on_hover_text(tl!("Delete captured frames after a successful export. Videos are kept.")).changed() {
+                if ui.checkbox(&mut clean, tl!("Auto-clean frames after export")).on_hover_text(tl!("Delete captured frames after a successful export. Videos are kept.")).changed() {
                     changed = true;
                 }
                 ui.separator();
@@ -1294,7 +1279,7 @@ mod ui_tests {
         let mut h = harness();
         menu(h.state_mut(), "timelapse.exportWorkbench", &json!({})).unwrap().unwrap();
         h.run_steps(2);
-        let label = "Record automatically (default: off)";
+        let label = "Record automatically";
         h.get_by_role_and_label(Role::CheckBox, label).click();
         h.run_steps(3);
         assert!(lock(&Timelapse::handle(h.state())).auto_start_setting, "the toggle must stick without a session");
