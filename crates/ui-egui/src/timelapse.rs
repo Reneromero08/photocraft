@@ -47,6 +47,8 @@ const VIDEO_MAX_SIDE: u32 = 1920;
 /// Frames are re-encoded once more by ffmpeg, so 85 loses nothing visible and is about half of 95.
 const FRAME_JPEG_QUALITY: u8 = 85;
 const LOG_LINES: usize = 40;
+/// Painting time pauses after this many quiet seconds, so the clock stops when drawing stops.
+const IDLE_SECONDS: Duration = Duration::from_secs(3);
 
 /// `session.json`, field-compatible with the PS Timelapse plug-in. Unknown fields are kept.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -83,6 +85,10 @@ struct SessionFile {
     auto_clean: bool,
     #[serde(default)]
     auto_start: bool,
+    #[serde(default)]
+    open_after_export: bool,
+    #[serde(default = "default_output_mode")]
+    output_mode: String,
     #[serde(flatten)]
     other: serde_json::Map<String, Value>,
 }
@@ -129,6 +135,12 @@ fn default_quality() -> String {
     "standard".into()
 }
 
+/// Both clips are kept by default: the full clip at playback FPS and the sped clip at the chosen
+/// length. Users who only want one can pick it in the workbench.
+fn default_output_mode() -> String {
+    "both".into()
+}
+
 impl SessionFile {
     fn fresh() -> Self {
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
@@ -148,6 +160,8 @@ impl SessionFile {
             quality: default_quality(),
             auto_clean: false,
             auto_start: false,
+            open_after_export: false,
+            output_mode: default_output_mode(),
             other: serde_json::Map::new(),
         }
     }
@@ -190,6 +204,8 @@ struct Recorder {
     recording: bool,
     /// Start of the current recording stretch; `None` while stopped.
     record_started: Option<Instant>,
+    /// Last committed revision while recording; the clock pauses after a quiet period.
+    last_change: Option<Instant>,
     auto_start_setting: bool,
     session: Option<Attached>,
     last_revision: u64,
@@ -203,6 +219,10 @@ struct Recorder {
     export: Option<ExportStatus>,
     /// Clear the attached session after a successful auto-clean export.
     cleanup_pending: bool,
+    /// The most recent export folder, for Watch and the completion banner.
+    last_export: Option<PathBuf>,
+    /// A finished export has already been announced (and maybe opened) this session.
+    export_notified: bool,
     /// Settings being edited in the panel (applied to the session on change).
     interval_edit: f32,
     tag_edit: String,
@@ -254,6 +274,8 @@ struct WorkbenchSettings {
     preview: f32,
     quality: String,
     auto_clean: bool,
+    open_after_export: bool,
+    output_mode: String,
 }
 
 impl Default for WorkbenchSettings {
@@ -267,6 +289,8 @@ impl Default for WorkbenchSettings {
             preview: default_preview_seconds(),
             quality: default_quality(),
             auto_clean: false,
+            open_after_export: false,
+            output_mode: default_output_mode(),
         }
     }
 }
@@ -284,6 +308,8 @@ impl Recorder {
                 preview: s.state.preview_seconds,
                 quality: s.state.quality.clone(),
                 auto_clean: s.state.auto_clean,
+                open_after_export: s.state.open_after_export,
+                output_mode: s.state.output_mode.clone(),
             };
         }
         self.workbench_open = true;
@@ -299,23 +325,36 @@ impl Recorder {
                 self.log(e);
             }
         }
+        self.record_started = None;
+        self.last_change = None;
         self.recording = false;
     }
 
-    /// Apply the export result: clean only on success, and clear the pending flag either way so
-    /// a later export with auto-clean off cannot inherit a stale cleanup.
-    fn finish_export(&mut self) {
-        if !self.cleanup_pending || !self.export.as_ref().is_some_and(|e| lock_status(e).1) {
+    /// Apply the export result once: announce it, optionally open the video, and clean only on
+    /// success. The pending flags clear either way so a later export cannot inherit them.
+    fn finish_export(&mut self, app: &PhotocraftApp) {
+        if !self.export.as_ref().is_some_and(|e| lock_status(e).1) {
             return;
         }
         let ok = self.export.as_ref().is_some_and(|e| lock_status(e).2);
-        self.cleanup_pending = false;
-        if ok {
-            self.session = None;
-            self.last_frame = None;
-            self.record_started = None;
-            self.recording = false;
-            self.log(tl!("Frames cleaned after export."));
+        if ok && !self.export_notified {
+            self.export_notified = true;
+            let open = self.session.as_ref().is_some_and(|s| s.state.open_after_export);
+            if open && let Some(folder) = &self.last_export {
+                let video = self.last_export.as_ref().unwrap_or(folder).join("full_timelapse.mp4").to_string_lossy().into_owned();
+                if let Some(open_url) = &app.services.open_url && let Err(e) = open_url(&video) {
+                    self.log(crate::i18n::fmt(tl!("Could not open the video: {error}"), &[("error", &e)]));
+                }
+            }
+        }
+        if self.cleanup_pending {
+            self.cleanup_pending = false;
+            if ok {
+                self.session = None;
+                self.last_frame = None;
+                self.stop_recording();
+                self.log(tl!("Frames cleaned after export."));
+            }
         }
     }
 
@@ -352,6 +391,7 @@ impl Recorder {
         self.last_frame = None;
         self.last_capture = None;
         self.record_started = None;
+        self.last_change = None;
         self.save()?;
         self.log(if resumed > 0 {
             crate::i18n::fmt(tl!("Resumed session: {count} frame(s) already captured."), &[("count", &resumed.to_string())])
@@ -378,6 +418,7 @@ impl Recorder {
             }
             self.recording = true;
             self.record_started = Some(Instant::now());
+            self.last_change = Some(Instant::now());
             // The first frame shows where the session (re)starts.
             self.pending_capture = true;
             self.log(tl!("Recording started."));
@@ -389,14 +430,19 @@ impl Recorder {
 
     /// Collect a finished frame, then record the latest revision when its quiet period is over.
     fn tick(&mut self, app: &PhotocraftApp, ctx: &egui::Context, force: bool) {
-        // Bank whole seconds while recording so a crash does not lose the session clock.
+        // The clock follows painting, not recording wall time: a quiet period pauses it. Whole
+        // seconds are banked so a crash does not lose them.
         if self.recording && let Some(started) = self.record_started {
+            let idle = self.last_change.map_or(true, |t| t.elapsed() > IDLE_SECONDS);
             let secs = started.elapsed().as_secs();
-            if secs >= 1 {
+            if idle || secs >= 1 {
                 if let Some(s) = &mut self.session {
                     s.state.recording_seconds = s.state.recording_seconds.saturating_add(secs);
                 }
-                self.record_started = Some(started + Duration::from_secs(secs));
+                self.record_started = if idle { None } else { Some(started + Duration::from_secs(secs)) };
+                if idle {
+                    self.last_change = None;
+                }
                 if let Err(e) = self.save() {
                     self.log(e);
                 }
@@ -439,6 +485,13 @@ impl Recorder {
             self.log(tl!("The recorded document was closed; recording stopped."));
             return;
         };
+        if st.revision != self.last_revision {
+            let now = Instant::now();
+            self.last_change = Some(now);
+            if self.record_started.is_none() {
+                self.record_started = Some(now);
+            }
+        }
         let debounce = Duration::from_secs(u64::from(session.state.interval_seconds));
         if !force {
             if st.revision != self.last_revision {
@@ -490,6 +543,8 @@ impl Recorder {
             let mut preview = self.wb.preview;
             let mut quality = self.wb.quality.clone();
             let mut clean = self.wb.auto_clean;
+            let mut open_after = self.wb.open_after_export;
+            let mut output_mode = self.wb.output_mode.clone();
             let frames = self.session.as_ref().map_or(0, |s| s.state.frame_count);
             let bytes = self.session.as_ref().map_or(0, |s| s.bytes);
             let exporting = self.export.as_ref().is_some_and(|e| !lock_status(e).1);
@@ -517,7 +572,7 @@ impl Recorder {
                             changed = true;
                         }
                     }
-                });
+                }).response.on_hover_text(tl!("Limits the short side; the artboard's ratio is kept and frames are never enlarged."));
                 let mode_label = match length_mode.as_str() {
                     "natural" => tl!("Natural — frames at playback FPS"),
                     "15" => tl!("15 s"),
@@ -540,7 +595,7 @@ impl Recorder {
                             changed = true;
                         }
                     }
-                });
+                }).response.on_hover_text(tl!("Natural plays each frame once at playback FPS; 15/30/60 s only speed frames up, never stretch them."));
                 if length_mode != "natural" && length_mode != "15" && length_mode != "30" && length_mode != "60" {
                     ui.horizontal(|ui| {
                         ui.label(tl!("Target length"));
@@ -555,34 +610,45 @@ impl Recorder {
                 ])).size(11.0));
                 ui.horizontal(|ui| {
                     ui.label(tl!("Playback FPS"));
-                    if ui.add(DragValue::new(&mut fps).range(1..=60)).changed() { changed = true; }
+                    if ui.add(DragValue::new(&mut fps).range(1..=60)).on_hover_text(tl!("Frames per second in the video. Raising it makes the clip shorter and smoother.")).changed() { changed = true; }
                 });
                 ui.horizontal(|ui| {
                     ui.label(tl!("Hold final frame"));
-                    if ui.add(DragValue::new(&mut hold).range(0.0..=30.0).suffix("s")).changed() { changed = true; }
+                    if ui.add(DragValue::new(&mut hold).range(0.0..=30.0).suffix("s")).on_hover_text(tl!("Keeps the finished artwork on screen at the end so viewers can see it.")).changed() { changed = true; }
                 });
                 ui.horizontal(|ui| {
                     ui.label(tl!("Show finished frame first"));
-                    if ui.add(DragValue::new(&mut preview).range(0.0..=30.0).suffix("s")).changed() { changed = true; }
+                    if ui.add(DragValue::new(&mut preview).range(0.0..=30.0).suffix("s")).on_hover_text(tl!("Opens the video on the finished artwork before playing the process.")).changed() { changed = true; }
                 });
                 let quality_label = if quality == "high" { tl!("High") } else { tl!("Standard") };
                 egui::ComboBox::from_label(tl!("Quality")).selected_text(quality_label).show_ui(ui, |ui| {
                     if ui.selectable_value(&mut quality, "standard".to_string(), tl!("Standard")).changed() { changed = true; }
                     if ui.selectable_value(&mut quality, "high".to_string(), tl!("High")).changed() { changed = true; }
-                });
-                if ui.checkbox(&mut clean, tl!("Auto-clean frames after export (default: off)")).changed() {
+                }).response.on_hover_text(tl!("H.264 quality: Standard is smaller, High keeps fine lines and gradients."));
+                let output_label = match output_mode.as_str() {
+                    "sped" => tl!("Sped clip only"), "full" => tl!("Full clip only"), _ => tl!("Both clips"),
+                };
+                egui::ComboBox::from_label(tl!("Output")).selected_text(output_label).show_ui(ui, |ui| {
+                    for (id, label) in [("both", tl!("Both clips")), ("sped", tl!("Sped clip only")), ("full", tl!("Full clip only"))] {
+                        if ui.selectable_value(&mut output_mode, id.to_string(), label).changed() { changed = true; }
+                    }
+                }).response.on_hover_text(tl!("Full plays every frame at playback FPS; sped fits them to the chosen length. Both is the default."));
+                if ui.checkbox(&mut open_after, tl!("Open video after export (default: off)")).on_hover_text(tl!("Launch the finished MP4 in the system video player when rendering completes.")).changed() {
+                    changed = true;
+                }
+                if ui.checkbox(&mut clean, tl!("Auto-clean frames after export (default: off)")).on_hover_text(tl!("Delete captured frames after a successful export. Videos are kept.")).changed() {
                     changed = true;
                 }
                 ui.separator();
                 ui.label(RichText::new(tl!("Deferred: trim, exclude frames, speed edit, suggest 15 s.")).size(10.0));
                 ui.add_space(4.0);
                 ui.add_enabled_ui(!exporting && frames >= 2, |ui| {
-                    if ui.button(tl!("Export MP4")).clicked() { do_export = true; }
+                    if ui.button(tl!("Export MP4")).on_hover_text(tl!("Render into a new timestamped folder; earlier exports are never overwritten.")).clicked() { do_export = true; }
                 });
                 ui.horizontal(|ui| {
-                    if ui.button(tl!("Watch")).clicked() { watch = true; }
-                    if ui.button(tl!("Show folder")).clicked() { reveal = true; }
-                    if ui.button(tl!("Clean frames now")).clicked() { clean_now = true; }
+                    if ui.button(tl!("Watch")).on_hover_text(tl!("Open the most recent exported video.")).clicked() { watch = true; }
+                    if ui.button(tl!("Show video folder")).on_hover_text(tl!("Open the folder holding the exported videos.")).clicked() { reveal = true; }
+                    if ui.button(tl!("Clean frames now")).on_hover_text(tl!("Delete captured frames now, keeping any exported videos.")).clicked() { clean_now = true; }
                 });
             });
             if changed {
@@ -595,6 +661,8 @@ impl Recorder {
                     preview: preview.max(0.0),
                     quality: quality.clone(),
                     auto_clean: clean,
+                    open_after_export: open_after,
+                    output_mode: output_mode.clone(),
                 };
                 if let Some(s) = &mut self.session {
                     s.state.export_resolution = resolution;
@@ -605,6 +673,8 @@ impl Recorder {
                     s.state.preview_seconds = preview.max(0.0);
                     s.state.quality = quality;
                     s.state.auto_clean = clean;
+                    s.state.open_after_export = open_after;
+                    s.state.output_mode = output_mode;
                 }
                 if let Err(e) = self.save() { self.log(e); }
             }
@@ -613,12 +683,12 @@ impl Recorder {
             }
             let folder = self.session.as_ref().map(|s| s.folder.clone());
             if watch && let Some(folder) = &folder {
-                let video = folder.join("full_timelapse.mp4").to_string_lossy().into_owned();
+                let video = self.last_export.as_ref().unwrap_or(folder).join("full_timelapse.mp4").to_string_lossy().into_owned();
                 if let Some(open) = &app.services.open_url && let Err(e) = open(&video) {
                     self.log(crate::i18n::fmt(tl!("Could not open the video: {error}"), &[("error", &e)]));
                 }
             }
-            if reveal && let Some(folder) = &folder {
+            if reveal && let Some(folder) = self.last_export.as_ref().or(folder.as_ref()) {
                 let folder = folder.to_string_lossy().into_owned();
                 if let Some(open) = &app.services.open_url && let Err(e) = open(&folder) {
                     self.log(crate::i18n::fmt(tl!("Could not open the folder: {error}"), &[("error", &e)]));
@@ -676,30 +746,39 @@ impl Recorder {
         };
         let folder = s.folder.clone();
         let auto_clean = state.auto_clean;
+        let output_mode = state.output_mode.clone();
+        // Each export gets its own folder so re-exporting never overwrites the previous videos.
+        let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis();
+        let export_folder = folder.join("exports").join(stamp.to_string());
+        if let Err(e) = std::fs::create_dir_all(&export_folder) {
+            self.log(crate::i18n::fmt(tl!("Could not create the export folder: {error}"), &[("error", &e.to_string())]));
+            return;
+        }
         let sped_name = opts.sped_name();
-        let status: ExportStatus = Arc::new(Mutex::new((tl!("Rendering the full timelapse…").to_string(), false, false)));
+        let thread_folder = export_folder.clone();
+        let status: ExportStatus = Arc::new(Mutex::new((tl!("Rendering the video…").to_string(), false, false)));
         let shared = status.clone();
         let spawned = std::thread::Builder::new().name("timelapse-export".into()).spawn(move || {
             let set = |msg: String, done: bool, ok: bool| *shared.lock().unwrap_or_else(PoisonError::into_inner) = (msg, done, ok);
-            for (i, (out, args)) in ffmpeg_jobs(opts).into_iter().enumerate() {
-                if i == 1 {
-                    set(tl!("Rendering the sped-up version…").to_string(), false, false);
-                }
+            for (out, args) in ffmpeg_jobs(opts, &thread_folder, &output_mode) {
+                set(crate::i18n::fmt(tl!("Rendering {out}…"), &[("out", &out)]), false, false);
                 if let Err(e) = run_ffmpeg(&folder, &args) {
                     set(crate::i18n::fmt(tl!("{out}: {error}"), &[("out", &out), ("error", &e)]), true, false);
                     return;
                 }
             }
             if auto_clean && let Err(e) = clean_frames(&folder) {
-                set(crate::i18n::fmt(tl!("Export done, but frames could not be cleaned: {error}"), &[("error", &e)]), true, true);
+                set(crate::i18n::fmt(tl!("Export complete, but frames could not be cleaned: {error}"), &[("error", &e)]), true, true);
                 return;
             }
-            let folder_display = folder.display().to_string();
-            set(crate::i18n::fmt(tl!("Done: full_timelapse.mp4 and {sped} in {folder}"), &[("sped", &sped_name), ("folder", &folder_display)]), true, true);
+            let folder_display = thread_folder.display().to_string();
+            set(crate::i18n::fmt(tl!("Export complete · {sped} in {folder}"), &[("sped", &sped_name), ("folder", &folder_display)]), true, true);
         });
         match spawned {
             Ok(_) => {
                 self.cleanup_pending = auto_clean;
+                self.export_notified = false;
+                self.last_export = Some(export_folder);
                 self.log(crate::i18n::fmt(tl!("Exporting {frames} frames at {width}×{height}."), &[("frames", &frames.to_string()), ("width", &w.to_string()), ("height", &h.to_string())]));
                 self.export = Some(status);
             }
@@ -870,7 +949,7 @@ impl ExportOptions {
 
 /// The two runs: the full clip at playback FPS and the whole session fitted to the target length.
 /// A preview of the finished frame is prepended and the final frame is held, both via ffmpeg filters.
-fn ffmpeg_jobs(opts: ExportOptions) -> Vec<(String, Vec<String>)> {
+fn ffmpeg_jobs(opts: ExportOptions, out_folder: &Path, mode: &str) -> Vec<(String, Vec<String>)> {
     let fit = format!("scale={}:{}:force_original_aspect_ratio=decrease,pad={}:{}:(ow-iw)/2:(oh-ih)/2:white,setsar=1", opts.width, opts.height, opts.width, opts.height);
     let hold = opts.hold_seconds.max(0.0);
     let preview = opts.preview_seconds.max(0.0);
@@ -920,14 +999,18 @@ fn ffmpeg_jobs(opts: ExportOptions) -> Vec<(String, Vec<String>)> {
         args.push(out.to_string());
         args
     };
-    let full = job(playback.clone(), f64::from(opts.playback_fps), Vec::new(), "full_timelapse.mp4");
+    let full = job(playback.clone(), f64::from(opts.playback_fps), Vec::new(), &out_folder.join("full_timelapse.mp4").to_string_lossy());
     let sped = job(
         format!("{sped_rate:.3}"),
         sped_rate,
         vec!["-r".to_string(), playback.clone()],
-        &opts.sped_name(),
+        &out_folder.join(opts.sped_name()).to_string_lossy(),
     );
-    vec![("full_timelapse.mp4".to_string(), full), (opts.sped_name(), sped)]
+    match mode {
+        "sped" => vec![(opts.sped_name(), sped)],
+        "full" => vec![("full_timelapse.mp4".to_string(), full)],
+        _ => vec![("full_timelapse.mp4".to_string(), full), (opts.sped_name(), sped)],
+    }
 }
 
 /// Deletes captured frames and `session.json` after a successful export; keeps the exported videos.
@@ -1019,7 +1102,9 @@ pub fn menu(app: &mut PhotocraftApp, id: &str, params: &Value) -> Option<Result<
         r.open = shown;
     }
     let frames = r.session.as_ref().map_or(0, |s| s.state.frame_count);
-    Some(Ok(json!({"open": r.open, "recording": r.recording, "frames": frames})))
+    let elapsed = r.session.as_ref().map_or(0, |s| s.state.recording_seconds)
+        + r.record_started.map_or(0, |started| started.elapsed().as_secs());
+    Some(Ok(json!({"open": r.open, "recording": r.recording, "frames": frames, "elapsed": elapsed})))
 }
 
 // ------------------------------------------------------------------ panel
@@ -1049,7 +1134,7 @@ pub fn tick(app: &mut PhotocraftApp, ctx: &egui::Context) {
         }
     }
     r.tick(app, ctx, false);
-    r.finish_export();
+    r.finish_export(app);
     take_pending(&mut r, app, ctx);
     let exporting = r.export.as_ref().is_some_and(|e| !lock_status(e).1);
     // The mini-bar clock advances even when no strokes arrive, so it needs repaints while recording.
@@ -1093,9 +1178,9 @@ pub fn panel(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     let mut r = lock(&handle);
     let mut toggle = false;
     let mut toggle_expand = false;
-    let mut capture_now = false;
     let mut export = false;
     let mut reveal = false;
+    let mut watch = false;
     let mut workbench = false;
     let mut settings_changed = false;
     let (name, frames, bytes) = r.session.as_ref().map_or((tl!("no session").to_string(), 0, 0), |s| (s.name.clone(), s.state.frame_count, s.bytes));
@@ -1125,16 +1210,19 @@ pub fn panel(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
         });
         ui.horizontal(|ui| {
             let (label, painted, icon) = if r.recording { (tl!("Stop"), tl!("Stop"), "pause") } else { (tl!("Start Recording"), tl!("Start"), "play") };
-            if craft::ui::buttons::Button::new(label).painted(painted).icon(IconSpec::svg(IconId::new(icon))).show(ui).clicked() {
+            let start = craft::ui::buttons::Button::new(label).painted(painted).icon(IconSpec::svg(IconId::new(icon))).show(ui);
+            if start.response.on_hover_text(tl!("Start recording, or stop it. A frame is saved for each edit while recording.")).clicked() {
                 toggle = true;
             }
             ui.add_enabled_ui(!exporting && frames >= 2, |ui| {
-                if craft::ui::buttons::Button::new(tl!("Export")).icon(IconSpec::svg(IconId::new("image"))).show(ui).clicked() {
+                let button = craft::ui::buttons::Button::new(tl!("Export")).icon(IconSpec::svg(IconId::new("image"))).show(ui);
+                if button.response.on_hover_text(tl!("Render the videos with the settings from the export workbench.")).clicked() {
                     export = true;
                 }
             });
             let (label, icon) = if r.expanded { (tl!("Collapse"), "chevron_up") } else { (tl!("Expand"), "chevron_down") };
-            if craft::ui::buttons::Button::new(label).icon(IconSpec::svg(IconId::new(icon))).show(ui).clicked() {
+            let expand = craft::ui::buttons::Button::new(label).icon(IconSpec::svg(IconId::new(icon))).show(ui);
+            if expand.response.on_hover_text(tl!("Show or hide session details and settings.")).clicked() {
                 toggle_expand = true;
             }
         });
@@ -1151,20 +1239,21 @@ pub fn panel(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
         };
         row(ui, tl!("Document"), name);
         row(ui, tl!("Frames"), if bytes > 0 { crate::i18n::fmt(tl!("{frames} · {size}"), &[("frames", &frames.to_string()), ("size", &human_size(bytes))]) } else { frames.to_string() });
-        ui.add_space(4.0);
-        if secondary_button(ui, tl!("Capture Frame Now"), ui.available_width()).clicked() {
-            capture_now = true;
-        }
         ui.add_space(6.0);
         section_label(ui, tl!("SETTINGS"));
         let mut auto_start = r.auto_start_setting;
-        if value_field(ui, &mut r.interval_edit, 0.0..=3600.0, "s", 80.0).changed() {
-            settings_changed = true;
-        }
-        if text_field(ui, egui::Id::unique("timelapse-ref-tag"), &mut r.tag_edit, "REF_", ui.available_width(), true).changed() {
-            settings_changed = true;
-        }
-        if ui.checkbox(&mut auto_start, tl!("Record automatically (default: off)")).changed() {
+        ui.horizontal(|ui| {
+            let interval = value_field(ui, &mut r.interval_edit, 0.0..=3600.0, "s", 80.0);
+            if interval.on_hover_text(tl!("Minimum quiet seconds before a new frame. 0 = one frame per edit.")).changed() {
+                settings_changed = true;
+            }
+            let tag = text_field(ui, egui::Id::unique("timelapse-ref-tag"), &mut r.tag_edit, "REF_", ui.available_width(), true);
+            if tag.on_hover_text(tl!("Layers or groups starting with this prefix are hidden in every frame.")).changed() {
+                settings_changed = true;
+            }
+        });
+        let auto = ui.checkbox(&mut auto_start, tl!("Record automatically (default: off)"));
+        if auto.on_hover_text(tl!("Start recording when a saved document is opened. Off by default; manual Start is always available.")).changed() {
             r.auto_start_setting = auto_start;
             if let Some(s) = &mut r.session {
                 s.state.auto_start = auto_start;
@@ -1173,18 +1262,35 @@ pub fn panel(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
         }
         ui.add_space(6.0);
         section_label(ui, tl!("EXPORT"));
-        if secondary_button(ui, tl!("Export settings →"), ui.available_width()).clicked() {
+        let settings_button = secondary_button(ui, tl!("Export settings →"), ui.available_width());
+        if settings_button.on_hover_text(tl!("Open the external workbench: resolution, length, quality and output files.")).clicked() {
             workbench = true;
         }
-        if let Some(status) = &r.export {
-            let (msg, _, _) = lock_status(status).clone();
-            ui.label(RichText::new(msg).color(t.text_dim).size(11.0));
-        }
         ui.add_enabled_ui(r.session.is_some(), |ui| {
-            if secondary_button(ui, tl!("Open Frames Folder"), ui.available_width()).clicked() {
+            let folder_button = secondary_button(ui, tl!("Open Frames Folder"), ui.available_width());
+            if folder_button.on_hover_text(tl!("Open the folder containing the captured frames and session.json.")).clicked() {
                 reveal = true;
             }
         });
+        });
+    }
+
+    // Pinned export progress/completion, so "done" is visible without scrolling.
+    if let Some(status) = &r.export {
+        let (msg, done, ok) = lock_status(status).clone();
+        ui.separator();
+        ui.vertical(|ui| {
+            ui.horizontal(|ui| {
+                if done {
+                    Icon::new(IconSpec::svg(IconId::new(if ok { "check" } else { "warning" })))
+                        .tone(if ok { Tone::Good } else { Tone::Bad })
+                        .show(ui);
+                }
+                ui.label(RichText::new(msg).color(if done && ok { t.text } else { t.text_dim }).size(11.0));
+            });
+            if done && ok && ui.button(tl!("Watch video")).clicked() {
+                watch = true;
+            }
         });
     }
 
@@ -1206,15 +1312,15 @@ pub fn panel(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
         let on = !r.recording;
         r.set_recording(app, on);
     }
-    if capture_now {
-        match r.attach(app) {
-            Ok(()) => r.pending_capture = true,
-            Err(e) => r.log(crate::i18n::fmt(tl!("Cannot capture: {error}"), &[("error", &e)])),
-        }
-    }
     take_pending(&mut r, app, ui.ctx());
     if export {
         r.start_export(app);
+    }
+    if watch && let Some(folder) = &r.last_export {
+        let video = folder.join("full_timelapse.mp4").to_string_lossy().into_owned();
+        if let Some(open) = &app.services.open_url && let Err(e) = open(&video) {
+            r.log(crate::i18n::fmt(tl!("Could not open the video: {error}"), &[("error", &e)]));
+        }
     }
     if workbench {
         r.workbench_open = true;
@@ -1438,6 +1544,8 @@ mod tests {
         assert_eq!(s.preview_seconds, 1.0);
         assert_eq!(s.quality, "standard");
         assert_eq!(s.length_mode, "natural");
+        assert_eq!(s.output_mode, "both");
+        assert!(!s.open_after_export);
         assert_eq!(s.recording_seconds, 0);
         assert!(!s.auto_clean);
     }
@@ -1454,7 +1562,7 @@ mod tests {
             preview_seconds: 0.0,
             crf: 23,
         };
-        let jobs = ffmpeg_jobs(opts);
+        let jobs = ffmpeg_jobs(opts, Path::new("."), "both");
         assert_eq!(jobs[1].1[jobs[1].1.iter().position(|a| a == "-framerate").unwrap() + 1], "30.000");
         assert!(jobs[0].1.contains(&"24".to_string()));
         assert_eq!(jobs[1].0, "sped_up_30s.mp4");
@@ -1490,7 +1598,8 @@ mod tests {
         let mut r = Recorder::default();
         r.cleanup_pending = true;
         r.export = Some(Arc::new(Mutex::new(("failed".into(), true, false))));
-        r.finish_export();
+        let app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        r.finish_export(&app);
         assert!(!r.cleanup_pending, "the flag must clear even on failure");
         assert!(r.session.is_none());
     }
@@ -1501,9 +1610,32 @@ mod tests {
         r.cleanup_pending = true;
         r.export = Some(Arc::new(Mutex::new(("done".into(), true, true))));
         r.session = Some(attached());
-        r.finish_export();
+        let app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        r.finish_export(&app);
         assert!(!r.cleanup_pending);
         assert!(r.session.is_none());
+    }
+
+    #[test]
+    fn output_mode_selects_only_the_requested_clips() {
+        let opts = ExportOptions {
+            frames: 24,
+            width: 640,
+            height: 640,
+            playback_fps: 24,
+            target_seconds: 1.0,
+            hold_seconds: 0.0,
+            preview_seconds: 0.0,
+            crf: 23,
+        };
+        let out = Path::new("exports/1");
+        let sped = ffmpeg_jobs(opts, out, "sped");
+        assert_eq!(sped.len(), 1);
+        assert!(sped[0].1.iter().any(|a| a.contains("sped_up_1s.mp4")));
+        let full = ffmpeg_jobs(opts, out, "full");
+        assert_eq!(full.len(), 1);
+        assert!(full[0].1.iter().any(|a| a.contains("full_timelapse.mp4")));
+        assert_eq!(ffmpeg_jobs(opts, out, "both").len(), 2);
     }
 
     #[test]
@@ -1520,7 +1652,7 @@ mod tests {
             preview_seconds: 0.0,
             crf: 23,
         };
-        let jobs = ffmpeg_jobs(opts);
+        let jobs = ffmpeg_jobs(opts, Path::new("."), "both");
         assert_eq!(jobs[1].1[jobs[1].1.iter().position(|a| a == "-framerate").unwrap() + 1], "24.000");
     }
 
@@ -1536,7 +1668,7 @@ mod tests {
             preview_seconds: 1.0,
             crf: 18,
         };
-        let jobs = ffmpeg_jobs(opts);
+        let jobs = ffmpeg_jobs(opts, Path::new("."), "both");
         let full = &jobs[0].1;
         assert!(full.iter().any(|a| a == "frame_000012.jpg"), "preview is the finished frame");
         assert!(full.iter().any(|a| a.contains("concat=n=3")), "preview, frames and hold are concatenated");

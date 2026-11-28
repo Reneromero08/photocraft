@@ -79,6 +79,24 @@ approved direction is **v6 — research-backed export settings**; earlier versio
   column changed the default workspace enough to break unrelated Layers-panel tests, so the panel
   remains dockable/draggable without altering the built-in layout.
 
+### v6.1 — sketch-driven cleanup (current)
+- The mini-bar clock now measures **painting time**, not recording wall time: it pauses after three
+  quiet seconds and resumes on the next edit. Verified over the control channel: `elapsed: 4` both
+  6 s and 12 s after the last stroke.
+- Removed **Capture Frame Now** from the panel — a frame is captured for every committed edit, so
+  the button was redundant. The control-channel `capture` command remains.
+- Export completion is now unmistakable: a pinned green check, `Export complete · <file> in <folder>`,
+  and a **Watch video** button that stays visible without scrolling.
+- Added **Open video after export** (default off) and an **Output** selector:
+  Both clips / Sped clip only / Full clip only. Both clips are the default because the original
+  implementation always produced `full_timelapse.mp4` (every frame at playback FPS) and a sped clip
+  fitted to the chosen length; users who only want one can now choose.
+- Every export writes to a new timestamped `exports/<ms>/` folder, so re-exporting no longer
+  overwrites the previous videos. Verified: two exports produced two separate folders with both MP4s.
+- Added hover explanations to every setting and button, including the side-by-side interval and
+  reference-prefix fields (still data entry, as in the updated sketch).
+- Workbench **Show folder** now opens the exported-video folder, not the frames folder.
+
 ---
 
 ## v5 — mini-export (superseded)
