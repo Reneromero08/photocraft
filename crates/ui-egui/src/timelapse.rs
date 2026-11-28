@@ -29,11 +29,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use craft::behavior::IconId;
 use craft::theme::variant::Tone;
-use craft::ui::contract::Show as _;
+use craft::ui::contract::{Props as _, Show as _};
 use craft::ui::display::Icon;
 use craft::ui::primitives::IconSpec;
 use egui::RichText;
-use egui::{Button, DragValue, TextEdit, Window};
+use egui::{DragValue, TextEdit, Window};
 use photocraft_doc::{DocId, Document, Layer, LayerContent};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -135,10 +135,10 @@ fn default_quality() -> String {
     "standard".into()
 }
 
-/// Both clips are kept by default: the full clip at playback FPS and the sped clip at the chosen
-/// length. Users who only want one can pick it in the workbench.
+/// The full clip at playback FPS is the default output: it preserves every captured frame at a
+/// constant rate and can be edited later. Sped or both clips are opt-in in the workbench.
 fn default_output_mode() -> String {
-    "both".into()
+    "full".into()
 }
 
 impl SessionFile {
@@ -1148,12 +1148,9 @@ fn section_label(ui: &mut egui::Ui, text: &str) {
     ui.label(RichText::new(text).strong());
 }
 
-fn secondary_button(ui: &mut egui::Ui, label: &str, width: f32) -> egui::Response {
-    ui.add_sized([width, 26.0], Button::new(label).frame(false))
-}
-
 fn value_field(
     ui: &mut egui::Ui,
+    _id: &str,
     value: &mut f32,
     range: std::ops::RangeInclusive<f32>,
     suffix: &str,
@@ -1243,7 +1240,7 @@ pub fn panel(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
         section_label(ui, tl!("SETTINGS"));
         let mut auto_start = r.auto_start_setting;
         ui.horizontal(|ui| {
-            let interval = value_field(ui, &mut r.interval_edit, 0.0..=3600.0, "s", 80.0);
+            let interval = ui.push_id("timelapse-interval", |ui| value_field(ui, "timelapse-interval", &mut r.interval_edit, 0.0..=3600.0, "s", 80.0)).inner;
             if interval.on_hover_text(tl!("Minimum quiet seconds before a new frame. 0 = one frame per edit.")).changed() {
                 settings_changed = true;
             }
@@ -1262,15 +1259,17 @@ pub fn panel(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
         }
         ui.add_space(6.0);
         section_label(ui, tl!("EXPORT"));
-        let settings_button = secondary_button(ui, tl!("Export settings →"), ui.available_width());
-        if settings_button.on_hover_text(tl!("Open the external workbench: resolution, length, quality and output files.")).clicked() {
-            workbench = true;
-        }
-        ui.add_enabled_ui(r.session.is_some(), |ui| {
-            let folder_button = secondary_button(ui, tl!("Open Frames Folder"), ui.available_width());
-            if folder_button.on_hover_text(tl!("Open the folder containing the captured frames and session.json.")).clicked() {
-                reveal = true;
+        ui.horizontal(|ui| {
+            let settings_button = craft::ui::buttons::Button::new(tl!("Export settings")).id_salt("timelapse-export-settings").show(ui);
+            if settings_button.response.on_hover_text(tl!("Open the external workbench: resolution, length, quality and output files.")).clicked() {
+                workbench = true;
             }
+            ui.add_enabled_ui(r.session.is_some(), |ui| {
+                let folder_button = craft::ui::buttons::Button::new(tl!("Open Frames Folder")).id_salt("timelapse-open-frames").show(ui);
+                if folder_button.response.on_hover_text(tl!("Open the folder containing the captured frames and session.json.")).clicked() {
+                    reveal = true;
+                }
+            });
         });
         });
     }
@@ -1370,6 +1369,20 @@ mod ui_tests {
         let expand = rect("Expand");
         assert!(start.right() <= export.left(), "Start and Export overlap: {start:?} {export:?}");
         assert!(export.right() <= expand.left(), "Export and Expand overlap: {export:?} {expand:?}");
+    }
+
+    #[test]
+    fn export_settings_and_frames_folder_are_buttons() {
+        let mut h = Harness::builder().with_context(app().ctx().clone()).with_size(vec2(292.0, 600.0)).build_ui_state(
+            |ui, app: &mut Box<PhotocraftApp>| crate::timelapse::panel(app, ui),
+            app(),
+        );
+        h.run_steps(2);
+        h.get_by_role_and_label(Role::Button, "Expand").click();
+        h.run_steps(2);
+        for label in ["Export settings", "Open Frames Folder"] {
+            h.get_by_role_and_label(Role::Button, label);
+        }
     }
 
     #[test]
@@ -1544,7 +1557,7 @@ mod tests {
         assert_eq!(s.preview_seconds, 1.0);
         assert_eq!(s.quality, "standard");
         assert_eq!(s.length_mode, "natural");
-        assert_eq!(s.output_mode, "both");
+        assert_eq!(s.output_mode, "full");
         assert!(!s.open_after_export);
         assert_eq!(s.recording_seconds, 0);
         assert!(!s.auto_clean);

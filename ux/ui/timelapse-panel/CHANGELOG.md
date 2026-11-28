@@ -88,9 +88,11 @@ approved direction is **v6 — research-backed export settings**; earlier versio
 - Export completion is now unmistakable: a pinned green check, `Export complete · <file> in <folder>`,
   and a **Watch video** button that stays visible without scrolling.
 - Added **Open video after export** (default off) and an **Output** selector:
-  Both clips / Sped clip only / Full clip only. Both clips are the default because the original
-  implementation always produced `full_timelapse.mp4` (every frame at playback FPS) and a sped clip
-  fitted to the chosen length; users who only want one can now choose.
+  Full clip only (default) / Sped clip only / Both clips. The full clip preserves every captured
+  frame at playback FPS and can be edited later; the sped clip and the original two-file output are
+  opt-in.
+- **Export settings** and **Open Frames Folder** are now framed buttons side by side under EXPORT,
+  matching the updated sketch and the workbench's Export MP4 / Watch / folder buttons.
 - Every export writes to a new timestamped `exports/<ms>/` folder, so re-exporting no longer
   overwrites the previous videos. Verified: two exports produced two separate folders with both MP4s.
 - Added hover explanations to every setting and button, including the side-by-side interval and
