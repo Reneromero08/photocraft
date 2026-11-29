@@ -79,6 +79,13 @@ approved direction is **v6 — research-backed export settings**; earlier versio
   column changed the default workspace enough to break unrelated Layers-panel tests, so the panel
   remains dockable/draggable without altering the built-in layout.
 
+### v7.2 — reopen loads the saved session
+- On launch, opening a saved document now attaches its `session.json` immediately, even when
+  auto-start is off. Previously the recorder stayed unattached until Start, so the panel showed
+  "no session" and `Clean frames now` was disabled after a restart.
+- Verified end-to-end: record → close → reopen shows the saved frame count with Export and Clean
+  enabled; clicking Clean removes frames and resets the count to 0 without pressing Start.
+
 ### v7.1 — clean resets the session
 - `Clean frames now` (and auto-clean after export) now reset `frameCount` and `bytes` to 0 and
   rewrite `session.json`, instead of deleting frame files while leaving the old count in memory.

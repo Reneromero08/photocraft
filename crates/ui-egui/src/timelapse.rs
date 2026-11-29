@@ -1091,10 +1091,15 @@ pub fn tick(app: &mut PhotocraftApp, ctx: &egui::Context) {
     let active_id = active.as_ref().map(|st| st.doc.id);
     if r.auto_start_checked != active_id {
         r.auto_start_checked = active_id;
-        let auto = active.as_ref().and_then(|st| st.path.as_deref())
-            .and_then(|path| session_folder(Path::new(path))).and_then(|(folder, _)| std::fs::read_to_string(folder.join("session.json")).ok())
-            .and_then(|text| serde_json::from_str::<SessionFile>(&text).ok()).is_some_and(|s| s.auto_start);
-        if auto {
+        // Reopening a saved document must load its session even when auto-start is off: otherwise
+        // the panel shows "no session" and Clean frames stays disabled until Start is pressed.
+        let saved = active.as_ref().and_then(|st| st.path.as_deref())
+            .and_then(|path| session_folder(Path::new(path)))
+            .is_some_and(|(folder, _)| folder.join("session.json").is_file());
+        if saved && let Err(e) = r.attach(app) {
+            r.log(e);
+        }
+        if r.session.as_ref().is_some_and(|s| s.state.auto_start) {
             r.set_recording(app, true);
         }
     }
@@ -1292,6 +1297,24 @@ mod ui_tests {
         let settings = rect("Settings");
         assert!(start.right() <= export.left(), "Start and Export overlap");
         assert!(export.right() <= folder.left() && folder.right() <= settings.left(), "action buttons overlap");
+    }
+
+    #[test]
+    fn reopening_a_document_loads_its_session_without_starting() {
+        let dir = tempfile::tempdir().unwrap();
+        let doc_path = dir.path().join("reopen.png");
+        let folder = dir.path().join("reopen_timelapse");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("session.json"), r#"{"sessionId":"x","frameCount":3,"referenceTag":"REF_"}"#).unwrap();
+        std::fs::write(folder.join("frame_000001.jpg"), b"x").unwrap();
+        let mut h = harness();
+        h.state_mut().run("file.new", json!({"width": 64, "height": 64, "background": "white"})).unwrap();
+        h.state_mut().session.active_mut().unwrap().path = Some(doc_path.to_string_lossy().into_owned());
+        h.run_steps(3);
+        let handle = Timelapse::handle(h.state());
+        let r = lock(&handle);
+        assert_eq!(r.session.as_ref().unwrap().state.frame_count, 3, "saved frames must load on reopen");
+        assert!(!r.recording, "loading must not start recording when auto-start is off");
     }
 
     #[test]
