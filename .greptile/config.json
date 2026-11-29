@@ -1,0 +1,8 @@
+{
+  "strictness": 2,
+  "commentTypes": ["logic", "syntax"],
+  "autoReview": ["open", "push"],
+  "includeKeywords": "timelapse",
+  "ignorePatterns": "*.md\n*.png\n*.jpg\n*.figcraft\n*.psd\nux/ui/timelapse-panel/**",
+  "instructions": "This repository is a fork used only for the native Timelapse feature. Review the timelapse recorder and its integration points (crates/ui-egui/src/timelapse.rs, panels/registry.rs, app/frame.rs, menu_catalog.rs, menus/*, lib.rs, crates/engine-core/src/shell_commands.rs). Ignore the rest of PhotoCraft; do not comment on unrelated engine, UI, packaging, or documentation code."
+}
