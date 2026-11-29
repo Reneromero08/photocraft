@@ -22,7 +22,7 @@ pub const SHELL_COMMANDS: &[(&str, &str, &[&str], Option<&str>)] = &[
     #[cfg(not(target_arch = "wasm32"))]
     ("window.timelapse", "Timelapse", &[], None),
     ("timelapse.exportWorkbench", "Export Video…", &[], None),
-    ("timelapse.devOverlay", "Timelapse Dev Overlay", &[], Some("Ctrl+Shift+L")),
+    ("timelapse.devOverlay", "Timelapse Dev Overlay", &[], Some("Ctrl+Shift+Q")),
     ("window.panel.closeGroup", "Close Tab Group", &[], None),
     ("window.panel.closeOthers", "Close Other Panels in Group", &[], None),
     ("window.panel.minimize", "Minimize Panel", &[], None),

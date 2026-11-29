@@ -29,8 +29,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use craft::behavior::IconId;
 use craft::theme::variant::Tone;
-use craft::ui::contract::{Props as _, Show as _};
+use craft::ui::contract::{Bind, Entry, Props as _, Show as _};
 use craft::ui::display::Icon;
+use craft::ui::pickers::ComboBox;
 use craft::ui::primitives::IconSpec;
 use egui::RichText;
 use egui::{DragValue, TextEdit, Window};
@@ -47,7 +48,6 @@ const VIDEO_MAX_SIDE: u32 = 1920;
 /// Frames are re-encoded once more by ffmpeg, so 85 loses nothing visible and is about half of 95.
 const FRAME_JPEG_QUALITY: u8 = 85;
 const LOG_LINES: usize = 40;
-/// Painting time pauses after this many quiet seconds, so the clock stops when drawing stops.
 
 /// `session.json`, field-compatible with the PS Timelapse plug-in. Unknown fields are kept.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -506,7 +506,7 @@ impl Recorder {
     }
 
     /// The external export workbench and the developer-only log overlay. Neither is a panel body:
-    /// the workbench is opened from Window › Export Video… or the mini bar, the overlay by Ctrl+Shift+L.
+    /// the workbench is opened from Window › Export Video… or the mini bar, the overlay by Ctrl+Shift+Q.
     fn overlay_windows(&mut self, _app: &PhotocraftApp, ctx: &egui::Context) {
         if self.workbench_open {
             let mut interval = self.interval_edit;
@@ -550,67 +550,43 @@ impl Recorder {
                     changed = true;
                 }
                 ui.separator();
-                let resolution_label = match resolution.as_str() {
-                    "720" => tl!("720p"),
-                    "1080" => tl!("1080p"),
-                    "1440" => tl!("1440p"),
-                    _ => tl!("Original"),
-                };
-                egui::ComboBox::from_label(tl!("Resolution"))
-                    .selected_text(resolution_label)
-                    .show_ui(ui, |ui| {
-                        for (id, label) in [("original", tl!("Original")), ("720", tl!("720p")), ("1080", tl!("1080p")), ("1440", tl!("1440p"))] {
-                            if ui.selectable_value(&mut resolution, id.to_string(), label).changed() {
-                                changed = true;
-                            }
-                        }
-                    })
-                    .response
-                    .on_hover_text(tl!("Limits the short side; the artboard's ratio is kept and frames are never enlarged."));
-                let output_label = match output_mode.as_str() {
-                    "sped" => tl!("Sped clip only"),
-                    "full" => tl!("Full clip only"),
-                    _ => tl!("Both clips"),
-                };
-                egui::ComboBox::from_label(tl!("Output"))
-                    .selected_text(output_label)
-                    .show_ui(ui, |ui| {
-                        for (id, label) in [("both", tl!("Both clips")), ("sped", tl!("Sped clip only")), ("full", tl!("Full clip only"))] {
-                            if ui.selectable_value(&mut output_mode, id.to_string(), label).changed() {
-                                changed = true;
-                            }
-                        }
-                    })
-                    .response
-                    .on_hover_text(tl!("Full plays every frame at playback FPS; sped fits them to the chosen length. Both is the default."));
+                if pick(
+                    ui,
+                    tl!("Resolution"),
+                    &mut resolution,
+                    &[("original", tl!("Original")), ("720", tl!("720p")), ("1080", tl!("1080p")), ("1440", tl!("1440p"))],
+                    tl!("Limits the short side; the artboard's ratio is kept and frames are never enlarged."),
+                ) {
+                    changed = true;
+                }
+                if pick(
+                    ui,
+                    tl!("Output"),
+                    &mut output_mode,
+                    &[("full", tl!("Full clip only")), ("sped", tl!("Sped clip only")), ("both", tl!("Both clips"))],
+                    tl!("Full plays every frame at playback FPS; sped fits them to the chosen length. Both is the default."),
+                ) {
+                    changed = true;
+                }
                 if output_mode != "full" {
-                    let mode_label = match length_mode.as_str() {
-                        "natural" => tl!("Natural — frames at playback FPS"),
-                        "15" => tl!("15 s"),
-                        "30" => tl!("30 s"),
-                        "60" => tl!("60 s"),
-                        _ => tl!("Custom length"),
-                    };
-                    egui::ComboBox::from_label(tl!("Length"))
-                        .selected_text(mode_label)
-                        .show_ui(ui, |ui| {
-                            for (id, label) in [
-                                ("natural", tl!("Natural — frames at playback FPS")),
-                                ("15", tl!("15 s")),
-                                ("30", tl!("30 s")),
-                                ("60", tl!("60 s")),
-                                ("custom", tl!("Custom length")),
-                            ] {
-                                if ui.selectable_value(&mut length_mode, id.to_string(), label).changed() {
-                                    if let Ok(seconds) = id.parse::<f32>() {
-                                        target = seconds;
-                                    }
-                                    changed = true;
-                                }
-                            }
-                        })
-                        .response
-                        .on_hover_text(tl!("Natural plays each frame once at playback FPS; 15/30/60 s only speed frames up, never stretch them."));
+                    if pick(
+                        ui,
+                        tl!("Length"),
+                        &mut length_mode,
+                        &[
+                            ("natural", tl!("Natural — frames at playback FPS")),
+                            ("15", tl!("15 s")),
+                            ("30", tl!("30 s")),
+                            ("60", tl!("60 s")),
+                            ("custom", tl!("Custom length")),
+                        ],
+                        tl!("Natural plays each frame once at playback FPS; 15/30/60 s only speed frames up, never stretch them."),
+                    ) {
+                        if let Ok(seconds) = length_mode.parse::<f32>() {
+                            target = seconds;
+                        }
+                        changed = true;
+                    }
                     if length_mode != "natural" && length_mode != "15" && length_mode != "30" && length_mode != "60" {
                         ui.horizontal(|ui| {
                             ui.label(tl!("Target length"));
@@ -650,19 +626,15 @@ impl Recorder {
                         changed = true;
                     }
                 });
-                let quality_label = if quality == "high" { tl!("High") } else { tl!("Standard") };
-                egui::ComboBox::from_label(tl!("Quality"))
-                    .selected_text(quality_label)
-                    .show_ui(ui, |ui| {
-                        if ui.selectable_value(&mut quality, "standard".to_string(), tl!("Standard")).changed() {
-                            changed = true;
-                        }
-                        if ui.selectable_value(&mut quality, "high".to_string(), tl!("High")).changed() {
-                            changed = true;
-                        }
-                    })
-                    .response
-                    .on_hover_text(tl!("H.264 quality: Standard is smaller, High keeps fine lines and gradients."));
+                if pick(
+                    ui,
+                    tl!("Quality"),
+                    &mut quality,
+                    &[("standard", tl!("Standard")), ("high", tl!("High"))],
+                    tl!("H.264 quality: Standard is smaller, High keeps fine lines and gradients."),
+                ) {
+                    changed = true;
+                }
                 if ui
                     .checkbox(&mut open_after, tl!("Open video after export"))
                     .on_hover_text(tl!("Launch the finished MP4 in the system video player when rendering completes."))
@@ -729,7 +701,7 @@ impl Recorder {
             let lines = self.log.clone();
             Window::new("DEV OVERLAY — external").open(&mut self.dev_open).default_width(420.0).show(ctx, |ui| {
                 ui.label(RichText::new("DEV OVERLAY — external").strong());
-                ui.label(RichText::new("Ctrl+Shift+L · not in the menu").color(egui::Color32::GRAY).size(11.0));
+                ui.label(RichText::new("Ctrl+Shift+Q · not in the menu").color(egui::Color32::GRAY).size(11.0));
                 ui.separator();
                 egui::ScrollArea::vertical().auto_shrink([false, true]).show(ui, |ui| {
                     for line in &lines {
@@ -1181,6 +1153,14 @@ pub fn tick(app: &mut PhotocraftApp, ctx: &egui::Context) {
     r.overlay_windows(app, ctx);
 }
 
+/// A themed combo box that reports a real edit (egui's ComboBox is disallowed by CI).
+fn pick(ui: &mut egui::Ui, label: &'static str, value: &mut String, options: &[(&'static str, &'static str)], tip: &'static str) -> bool {
+    let entries: Vec<Entry<String>> = options.iter().map(|(id, text)| Entry::new((*id).to_string(), *text)).collect();
+    let out = ComboBox::new(label, Bind::bound(value), &entries).show(ui);
+    out.edit.response.on_hover_text(tip);
+    !out.edit.events.is_empty()
+}
+
 fn clock(secs: f64) -> String {
     let secs = secs.max(0.0).round() as u64;
     format!("{:02}:{:02}", (secs / 60) % 60, secs % 60)
@@ -1352,7 +1332,7 @@ mod ui_tests {
 
     #[test]
     fn mini_bar_action_buttons_do_not_overlap() {
-        let mut h = harness();
+        let h = harness();
         let rect = |label: &str| {
             h.query_all_by_role(Role::Button)
                 .find(|n| n.accesskit_node().label().as_deref() == Some(label))
@@ -1577,10 +1557,7 @@ mod tests {
 
     #[test]
     fn starting_again_clears_the_watch_slot() {
-        let mut r = Recorder::default();
-        r.export = Some(Arc::new(Mutex::new(("done".into(), true, true))));
-        r.export_notified = true;
-        r.recording = false;
+        let mut r = Recorder { export: Some(Arc::new(Mutex::new(("done".into(), true, true)))), export_notified: true, ..Default::default() };
         let app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
         r.set_recording(&app, true);
         assert!(r.export.is_none(), "Watch must flip back to Export on Start");
@@ -1622,9 +1599,7 @@ mod tests {
 
     #[test]
     fn a_failed_export_never_inherits_clean_pending() {
-        let mut r = Recorder::default();
-        r.cleanup_pending = true;
-        r.export = Some(Arc::new(Mutex::new(("failed".into(), true, false))));
+        let mut r = Recorder { cleanup_pending: true, export: Some(Arc::new(Mutex::new(("failed".into(), true, false)))), ..Default::default() };
         let app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
         r.finish_export(&app);
         assert!(!r.cleanup_pending, "the flag must clear even on failure");
@@ -1633,10 +1608,12 @@ mod tests {
 
     #[test]
     fn a_successful_clean_clears_the_session() {
-        let mut r = Recorder::default();
-        r.cleanup_pending = true;
-        r.export = Some(Arc::new(Mutex::new(("done".into(), true, true))));
-        r.session = Some(attached());
+        let mut r = Recorder {
+            cleanup_pending: true,
+            export: Some(Arc::new(Mutex::new(("done".into(), true, true)))),
+            session: Some(attached()),
+            ..Default::default()
+        };
         let app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
         r.finish_export(&app);
         assert!(!r.cleanup_pending);
