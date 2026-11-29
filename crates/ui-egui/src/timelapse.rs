@@ -209,8 +209,9 @@ struct Recorder {
     export: Option<ExportStatus>,
     /// Clear the attached session after a successful auto-clean export.
     cleanup_pending: bool,
-    /// The most recent export folder, for Watch and the completion banner.
+    /// The most recent export folder and its primary video, for Watch.
     last_export: Option<PathBuf>,
+    last_export_video: Option<PathBuf>,
     /// A finished export has already been announced (and maybe opened) this session.
     export_notified: bool,
     /// Settings being edited in the panel (applied to the session on change).
@@ -709,6 +710,12 @@ impl Recorder {
             return;
         }
         let sped_name = opts.sped_name();
+        let outputs = match output_mode.as_str() {
+            "sped" => sped_name.clone(),
+            "full" => "full_timelapse.mp4".to_string(),
+            _ => format!("full_timelapse.mp4 and {sped_name}"),
+        };
+        let primary = primary_video(&output_mode, &sped_name);
         let thread_folder = export_folder.clone();
         let status: ExportStatus = Arc::new(Mutex::new((tl!("Rendering the video…").to_string(), false, false)));
         let shared = status.clone();
@@ -726,13 +733,14 @@ impl Recorder {
                 return;
             }
             let folder_display = thread_folder.display().to_string();
-            set(crate::i18n::fmt(tl!("Export complete · {sped} in {folder}"), &[("sped", &sped_name), ("folder", &folder_display)]), true, true);
+            set(crate::i18n::fmt(tl!("Export complete · {outputs} in {folder}"), &[("outputs", &outputs), ("folder", &folder_display)]), true, true);
         });
         match spawned {
             Ok(_) => {
                 self.cleanup_pending = auto_clean;
                 self.export_notified = false;
-                self.last_export = Some(export_folder);
+                self.last_export = Some(export_folder.clone());
+                self.last_export_video = Some(export_folder.join(primary));
                 self.log(crate::i18n::fmt(tl!("Exporting {frames} frames at {width}×{height}."), &[("frames", &frames.to_string()), ("width", &w.to_string()), ("height", &h.to_string())]));
                 self.export = Some(status);
             }
@@ -980,6 +988,11 @@ fn clean_frames(folder: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// The file Watch opens: a sped-only export has no full clip.
+fn primary_video(mode: &str, sped_name: &str) -> String {
+    if mode == "sped" { sped_name.to_string() } else { "full_timelapse.mp4".to_string() }
+}
+
 fn run_ffmpeg(folder: &Path, args: &[String]) -> Result<(), String> {
     let mut cmd = std::process::Command::new("ffmpeg");
     cmd.args(args).current_dir(folder).stdin(std::process::Stdio::null());
@@ -1218,8 +1231,8 @@ pub fn panel(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     if export {
         r.start_export(app);
     }
-    if watch && let Some(folder) = &r.last_export {
-        let video = folder.join("full_timelapse.mp4").to_string_lossy().into_owned();
+    if watch && let Some(video) = &r.last_export_video {
+        let video = video.to_string_lossy().into_owned();
         if let Some(open) = &app.services.open_url && let Err(e) = open(&video) {
             r.log(crate::i18n::fmt(tl!("Could not open the video: {error}"), &[("error", &e)]));
         }
@@ -1545,6 +1558,13 @@ mod tests {
         r.finish_export(&app);
         assert!(!r.cleanup_pending);
         assert!(r.session.is_none());
+    }
+
+    #[test]
+    fn watch_target_matches_the_output_mode() {
+        assert_eq!(primary_video("full", "sped_up_30s.mp4"), "full_timelapse.mp4");
+        assert_eq!(primary_video("both", "sped_up_30s.mp4"), "full_timelapse.mp4");
+        assert_eq!(primary_video("sped", "sped_up_30s.mp4"), "sped_up_30s.mp4");
     }
 
     #[test]
