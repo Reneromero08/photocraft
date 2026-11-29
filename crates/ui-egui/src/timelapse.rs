@@ -516,6 +516,7 @@ impl Recorder {
             let mut clean = self.wb.auto_clean;
             let mut open_after = self.wb.open_after_export;
             let mut output_mode = self.wb.output_mode.clone();
+            let has_session = self.session.is_some();
             let mut changed = false;
             let mut clean_now = false;
             Window::new(tl!("Settings")).open(&mut self.workbench_open).resizable(false).default_width(340.0).show(ctx, |ui| {
@@ -608,7 +609,9 @@ impl Recorder {
                     changed = true;
                 }
                 ui.separator();
-                if ui.button(tl!("Clean frames now")).on_hover_text(tl!("Delete captured frames now, keeping any exported videos.")).clicked() { clean_now = true; }
+                ui.add_enabled_ui(has_session, |ui| {
+                    if ui.button(tl!("Clean frames now")).on_hover_text(tl!("Delete captured frames now, keeping any exported videos.")).clicked() { clean_now = true; }
+                });
             });
             if changed {
                 self.interval_edit = interval;
@@ -970,7 +973,7 @@ fn clean_frames(folder: &Path) -> Result<(), String> {
         let entry = entry.map_err(|e| e.to_string())?;
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        if (name.starts_with("frame_") && name.ends_with(".jpg")) || name == "session.json" {
+        if name.starts_with("frame_") || name == "session.json" {
             std::fs::remove_file(entry.path()).map_err(|e| e.to_string())?;
         }
     }
@@ -1508,6 +1511,7 @@ mod tests {
         attached.state.frame_count = 5;
         attached.bytes = 500;
         std::fs::write(dir.path().join("frame_000001.jpg"), b"x").unwrap();
+        std::fs::write(dir.path().join("frame_000002.jpg.part"), b"x").unwrap();
         std::fs::write(dir.path().join("session.json"), b"{}").unwrap();
         r.session = Some(attached);
         r.clear_frames().unwrap();
@@ -1515,6 +1519,7 @@ mod tests {
         assert_eq!(session.state.frame_count, 0);
         assert_eq!(session.bytes, 0);
         assert!(!dir.path().join("frame_000001.jpg").exists());
+        assert!(!dir.path().join("frame_000002.jpg.part").exists(), "interrupted writes must be cleaned too");
         let text = std::fs::read_to_string(dir.path().join("session.json")).unwrap();
         assert!(text.contains("\"frameCount\": 0"));
     }
