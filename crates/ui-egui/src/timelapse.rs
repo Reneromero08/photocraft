@@ -190,7 +190,14 @@ type FrameSlot = Arc<Mutex<Option<Result<FrameDone, String>>>>;
 /// Export progress: message, finished, video succeeded, cleanup succeeded.
 type ExportStatus = Arc<Mutex<(String, bool, bool, bool)>>;
 
-#[derive(Default)]
+/// The exact export whose frames may be cleaned, so switching documents can't clean the wrong folder.
+#[derive(Clone)]
+struct ExportCleanup {
+    folder: PathBuf,
+    up_to: u32,
+    doc: DocId,
+}
+
 struct Recorder {
     open: bool,
     workbench_open: bool,
@@ -214,8 +221,8 @@ struct Recorder {
     capture: Option<(u32, u64, FrameSlot)>,
     /// An ffmpeg export in progress: message, finished, video and cleanup results.
     export: Option<ExportStatus>,
-    /// Clear the attached session after a successful auto-clean export.
-    cleanup_pending: bool,
+    /// Cleanup target captured when the export was started, not whatever session is attached later.
+    cleanup: Option<ExportCleanup>,
     /// The most recent export folder and its primary video, for Watch.
     last_export: Option<PathBuf>,
     last_export_video: Option<PathBuf>,
@@ -227,6 +234,35 @@ struct Recorder {
     log: Vec<String>,
     /// Take a frame as soon as no other is being written (Capture Frame Now, recording start).
     pending_capture: bool,
+}
+
+impl Default for Recorder {
+    fn default() -> Self {
+        Self {
+            tag_edit: default_tag(),
+            wb: WorkbenchSettings::default(),
+            open: false,
+            workbench_open: false,
+            dev_open: false,
+            auto_start_checked: None,
+            recording: false,
+            auto_start_setting: false,
+            session: None,
+            last_revision: 0,
+            last_observed: 0,
+            last_frame: None,
+            last_capture: None,
+            capture: None,
+            export: None,
+            cleanup: None,
+            last_export: None,
+            last_export_video: None,
+            export_notified: false,
+            interval_edit: 0.0,
+            log: Vec::new(),
+            pending_capture: false,
+        }
+    }
 }
 
 /// The app's recorder: shared by clones of the UI state, never saved with it, and equal to any
@@ -334,11 +370,11 @@ impl Recorder {
             return;
         }
         if !video_ok {
-            self.cleanup_pending = false;
+            self.cleanup = None;
             return;
         }
         if !cleanup_ok {
-            self.cleanup_pending = false;
+            self.cleanup = None;
             self.log(tl!("Export complete, but some frames could not be cleaned."));
         }
         if video_ok && !self.export_notified {
@@ -351,10 +387,19 @@ impl Recorder {
                 self.log(crate::i18n::fmt(tl!("Could not open the video: {error}"), &[("error", &e)]));
             }
         }
-        if video_ok && cleanup_ok && self.cleanup_pending {
-            self.cleanup_pending = false;
-            if let Err(e) = self.clear_frames() {
+        if video_ok
+            && cleanup_ok
+            && let Some(cleanup) = self.cleanup.take()
+        {
+            if let Err(e) = clean_frames(&cleanup.folder, Some(cleanup.up_to)) {
                 self.log(e);
+            } else if self.session.as_ref().is_some_and(|s| s.doc == cleanup.doc && s.folder == cleanup.folder)
+                && let Some(s) = &mut self.session
+            {
+                s.state.frame_count = 0;
+                s.bytes = 0;
+                self.last_frame = None;
+                let _ = self.save();
             }
         }
     }
@@ -465,9 +510,11 @@ impl Recorder {
             return;
         }
         if on {
-            // Starting again turns Watch back into Export and clears the old completion notice.
-            self.export = None;
-            self.export_notified = false;
+            // Watch reverts to Export, but a running worker keeps its handle and cleanup target.
+            if !self.export.as_ref().is_some_and(|e| !lock_status(e).1) {
+                self.export = None;
+                self.export_notified = false;
+            }
             if let Err(e) = self.attach(app) {
                 self.log(crate::i18n::fmt(tl!("Cannot start: {error}"), &[("error", &e)]));
                 return;
@@ -477,6 +524,13 @@ impl Recorder {
             self.pending_capture = true;
             self.log(tl!("Recording started."));
         } else {
+            // Flush a revision still waiting in the debounce so Stop ends on the final artwork.
+            if let (Some(s), Some(st)) = (self.session.as_ref(), app.session.active())
+                && s.doc == st.doc.id
+                && st.revision != self.last_revision
+            {
+                self.pending_capture = true;
+            }
             self.stop_recording();
             self.log(tl!("Recording stopped."));
         }
@@ -839,7 +893,7 @@ impl Recorder {
         });
         match spawned {
             Ok(_) => {
-                self.cleanup_pending = auto_clean;
+                self.cleanup = auto_clean.then_some(ExportCleanup { folder: export_folder.clone(), up_to: frames, doc: s.doc });
                 self.export_notified = false;
                 self.last_export = Some(export_folder.clone());
                 self.last_export_video = Some(export_folder.join(primary));
@@ -945,7 +999,7 @@ fn shrunk(doc: Document, max_side: u32) -> Result<Document, String> {
 /// Whether two frames would look the same: same canvas and identical layers. Selections, guides,
 /// paths and the like live on the document too but never show in a frame.
 fn looks_the_same(a: &Document, b: &Document) -> bool {
-    a.size == b.size && a.mode == b.mode && a.depth == b.depth && a.icc_profile == b.icc_profile && a.layers == b.layers
+    a.size == b.size && a.mode == b.mode && a.depth == b.depth && a.icc_profile == b.icc_profile && a.global_light == b.global_light && a.layers == b.layers
 }
 
 /// Writes the frame for `doc` unless it would look exactly like `previous`.
@@ -1202,7 +1256,15 @@ pub fn tick(app: &mut PhotocraftApp, ctx: &egui::Context) {
     let mut r = lock(&handle);
     let active = app.session.active();
     let active_id = active.as_ref().map(|st| st.doc.id);
-    if r.auto_start_checked != active_id {
+    // A frame worker may still be writing to the old document's folder; finish it before switching.
+    if r.recording && r.session.as_ref().is_some_and(|s| Some(s.doc) != active_id) {
+        if r.capture.is_some() {
+            return;
+        }
+        r.stop_recording();
+        r.log(tl!("Recording stopped because the recorded document is no longer active."));
+    }
+    if r.capture.is_none() && r.auto_start_checked != active_id {
         r.auto_start_checked = active_id;
         // Reopening a saved document must load its session even when auto-start is off: otherwise
         // the panel shows "no session" and Clean frames stays disabled until Start is pressed.
@@ -1708,24 +1770,31 @@ mod tests {
 
     #[test]
     fn a_failed_export_never_inherits_clean_pending() {
-        let mut r = Recorder { cleanup_pending: true, export: Some(Arc::new(Mutex::new(("failed".into(), true, false, false)))), ..Default::default() };
-        let app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
-        r.finish_export(&app);
-        assert!(!r.cleanup_pending, "the flag must clear even on failure");
-        assert!(r.session.is_none());
-    }
-
-    #[test]
-    fn a_successful_clean_clears_the_session() {
         let mut r = Recorder {
-            cleanup_pending: true,
-            export: Some(Arc::new(Mutex::new(("done".into(), true, true, true)))),
-            session: Some(attached()),
+            cleanup: Some(ExportCleanup { folder: PathBuf::from("unused"), up_to: 1, doc: DocId::fresh() }),
+            export: Some(Arc::new(Mutex::new(("failed".into(), true, false, false)))),
             ..Default::default()
         };
         let app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
         r.finish_export(&app);
-        assert!(!r.cleanup_pending);
+        assert!(r.cleanup.is_none(), "the cleanup target must clear even on failure");
+    }
+
+    #[test]
+    fn a_successful_clean_clears_the_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut attached = attached();
+        attached.folder = dir.path().to_path_buf();
+        attached.state.frame_count = 4;
+        let mut r = Recorder {
+            cleanup: Some(ExportCleanup { folder: dir.path().to_path_buf(), up_to: 4, doc: attached.doc }),
+            export: Some(Arc::new(Mutex::new(("done".into(), true, true, true)))),
+            session: Some(attached),
+            ..Default::default()
+        };
+        let app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        r.finish_export(&app);
+        assert!(r.cleanup.is_none());
         assert_eq!(r.session.as_ref().unwrap().state.frame_count, 0, "cleaning keeps the session attached");
     }
 
