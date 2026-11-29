@@ -339,6 +339,19 @@ impl Recorder {
         }
     }
 
+    /// Delete captured frames and reset the session so the next recording starts at frame 1.
+    /// The session stays attached, so the folder button keeps working and `session.json` is rewritten.
+    fn clear_frames(&mut self) -> Result<(), String> {
+        let folder = self.session.as_ref().map(|s| s.folder.clone()).ok_or_else(|| tl!("No session to clean.").to_string())?;
+        clean_frames(&folder)?;
+        if let Some(s) = &mut self.session {
+            s.state.frame_count = 0;
+            s.bytes = 0;
+        }
+        self.last_frame = None;
+        self.save()
+    }
+
     fn log(&mut self, msg: impl Into<String>) {
         let secs = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
         let (h, m, s) = ((secs / 3600) % 24, (secs / 60) % 60, secs % 60);
@@ -632,8 +645,7 @@ impl Recorder {
                 }
                 if let Err(e) = self.save() { self.log(e); }
             }
-            let folder = self.session.as_ref().map(|s| s.folder.clone());
-            if clean_now && let Some(folder) = &folder && let Err(e) = clean_frames(folder) {
+            if clean_now && let Err(e) = self.clear_frames() {
                 self.log(e);
             }
         }
@@ -1485,6 +1497,26 @@ mod tests {
         state.output_mode = "sped".into();
         state.target_seconds = 30.0;
         assert_eq!(clip_seconds(&state, 214), 30.0);
+    }
+
+    #[test]
+    fn clearing_frames_resets_the_session_and_keeps_the_folder() {
+        let mut r = Recorder::default();
+        let dir = tempfile::tempdir().unwrap();
+        let mut attached = attached();
+        attached.folder = dir.path().to_path_buf();
+        attached.state.frame_count = 5;
+        attached.bytes = 500;
+        std::fs::write(dir.path().join("frame_000001.jpg"), b"x").unwrap();
+        std::fs::write(dir.path().join("session.json"), b"{}").unwrap();
+        r.session = Some(attached);
+        r.clear_frames().unwrap();
+        let session = r.session.as_ref().unwrap();
+        assert_eq!(session.state.frame_count, 0);
+        assert_eq!(session.bytes, 0);
+        assert!(!dir.path().join("frame_000001.jpg").exists());
+        let text = std::fs::read_to_string(dir.path().join("session.json")).unwrap();
+        assert!(text.contains("\"frameCount\": 0"));
     }
 
     #[test]

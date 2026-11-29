@@ -79,7 +79,15 @@ approved direction is **v6 — research-backed export settings**; earlier versio
   column changed the default workspace enough to break unrelated Layers-panel tests, so the panel
   remains dockable/draggable without altering the built-in layout.
 
-### v7 — minimal panel, one Settings menu (current)
+### v7.1 — clean resets the session
+- `Clean frames now` (and auto-clean after export) now reset `frameCount` and `bytes` to 0 and
+  rewrite `session.json`, instead of deleting frame files while leaving the old count in memory.
+  Without this, a new recording resumed at the old frame number and the next export re-used the
+  deleted frames. The session stays attached so the folder button keeps working.
+- Verified end-to-end: after cleaning, frames are gone, `session.json` reports 0 frames, and the
+  control channel reports `frames: 0`.
+
+### v7 — minimal panel, one Settings menu (superseded)
 - The panel is now only a mini bar: row 1 shows the state dot, document icon + truncated name and
   the error badge; row 2 shows frames, size and clip time with icons; row 3 has Start/Stop, the
   shared Export/Watch slot, an icon-only frames-folder button and an icon-only Settings button.
