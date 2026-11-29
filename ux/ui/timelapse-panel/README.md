@@ -17,7 +17,7 @@ This folder holds the design history for the native **Window › Timelapse** pan
    playback FPS, hold final frame (2 s), show finished frame first (1 s), quality
    (CRF 23 / 18), auto-clean (off), and post-export Watch / Show folder.
    There is deliberately **no ratio preset** — the artboard sets the ratio.
-5. **Dev overlay is external** (`Ctrl+Shift+L`) — no log in the panel; errors appear as a badge.
+5. **Dev overlay is external** (`Ctrl+Shift+Q`) — no log in the panel; errors appear as a badge.
 
 The FigCraft files are editable design artifacts, not code. The code state they refer
 to is the local branch `timelapse-native-stroke`; see `CHANGELOG.md` for commit SHAs

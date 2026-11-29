@@ -93,6 +93,7 @@ pub fn is_enabled(app: &PhotocraftApp, id: &str) -> bool {
         // With one document open the key stays quiet, as in Photoshop, rather than reporting why.
         "window.nextDocument" | "window.previousDocument" => app.session.active().is_some(),
         i if panel_alias(i).is_some() || workspace_id(i).is_some() => true,
+        "window.panel.timelapse" => true,
         i if proof_preset(i).is_some() => app.session.active().is_some(),
         // "Custom…" is the full Proof Setup dialog.
         "view.proofSetup.custom" => app.session.active().is_some(),

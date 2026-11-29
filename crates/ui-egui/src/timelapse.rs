@@ -228,12 +228,18 @@ struct Recorder {
     last_export_video: Option<PathBuf>,
     /// A finished export has already been announced (and maybe opened) this session.
     export_notified: bool,
+    /// The exporting document's "open video after export" choice, captured at export start.
+    export_open_video: bool,
     /// Settings being edited in the panel (applied to the session on change).
     interval_edit: f32,
     tag_edit: String,
     log: Vec<String>,
+    /// Errors seen this session, independent of the display language.
+    error_count: usize,
     /// Take a frame as soon as no other is being written (Capture Frame Now, recording start).
     pending_capture: bool,
+    /// The document that requested the queued capture, so a tab switch can't redirect it.
+    pending_doc: Option<DocId>,
 }
 
 impl Default for Recorder {
@@ -258,9 +264,12 @@ impl Default for Recorder {
             last_export: None,
             last_export_video: None,
             export_notified: false,
+            export_open_video: false,
             interval_edit: 0.0,
             log: Vec::new(),
+            error_count: 0,
             pending_capture: false,
+            pending_doc: None,
         }
     }
 }
@@ -375,16 +384,16 @@ impl Recorder {
         }
         if !cleanup_ok {
             self.cleanup = None;
-            self.log(tl!("Export complete, but some frames could not be cleaned."));
+            self.log_error(tl!("Export complete, but some frames could not be cleaned."));
         }
         if video_ok && !self.export_notified {
             self.export_notified = true;
-            if self.session.as_ref().is_some_and(|s| s.state.open_after_export)
+            if self.export_open_video
                 && let Some(video) = &self.last_export_video
                 && let Some(open_url) = &app.services.open_url
                 && let Err(e) = open_url(&video.to_string_lossy())
             {
-                self.log(crate::i18n::fmt(tl!("Could not open the video: {error}"), &[("error", &e)]));
+                self.log_error(crate::i18n::fmt(tl!("Could not open the video: {error}"), &[("error", &e)]));
             }
         }
         if video_ok
@@ -392,7 +401,7 @@ impl Recorder {
             && let Some(cleanup) = self.cleanup.take()
         {
             if let Err(e) = clean_frames(&cleanup.folder, Some(cleanup.up_to)) {
-                self.log(e);
+                self.log_error(e);
             } else if self.session.as_ref().is_some_and(|s| s.doc == cleanup.doc && s.folder == cleanup.folder)
                 && let Some(s) = &mut self.session
             {
@@ -427,10 +436,16 @@ impl Recorder {
         self.log.truncate(LOG_LINES);
     }
 
+    fn log_error(&mut self, msg: impl Into<String>) {
+        self.error_count = self.error_count.saturating_add(1);
+        self.log(msg);
+    }
+
     /// Attach to the active document, loading or starting its session folder.
     fn attach(&mut self, app: &PhotocraftApp) -> Result<(), String> {
         let st = app.session.active().ok_or_else(|| tl!("No document is open.").to_string())?;
-        if self.session.as_ref().is_some_and(|s| s.doc == st.doc.id) {
+        let previous_doc = self.session.as_ref().map(|s| s.doc);
+        if previous_doc == Some(st.doc.id) {
             return Ok(());
         }
         if self.capture.is_some() {
@@ -458,7 +473,12 @@ impl Recorder {
             Err(_) => (SessionFile::fresh(), true),
         };
         if fresh {
-            // Drafts edited before a session existed must survive the first attach.
+            // Drafts edited before a session existed must survive the first attach, but the
+            // opt-in to start recording is per document and must not leak from the previous one.
+            if previous_doc.is_some() {
+                state.auto_start = false;
+                self.auto_start_setting = false;
+            }
             state.interval_seconds = self.interval_edit.round().clamp(0.0, 3600.0) as u32;
             state.reference_tag = self.tag_edit.clone();
             state.auto_start = self.auto_start_setting;
@@ -477,19 +497,19 @@ impl Recorder {
         // Never overwrite frames a stale count doesn't know about.
         state.frame_count = state.frame_count.max(highest_frame(&folder));
         let resumed = state.frame_count;
+        // Persist before installing the attachment, so a failed write leaves no half-loaded session.
+        let text = serde_json::to_string_pretty(&state).map_err(|e| e.to_string())?;
+        std::fs::write(&file, text).map_err(|e| crate::i18n::fmt(tl!("Could not write session.json: {error}"), &[("error", &e.to_string())]))?;
         self.interval_edit = state.interval_seconds as f32;
         self.tag_edit = state.reference_tag.clone();
         self.auto_start_setting = state.auto_start;
-        if !self.workbench_open {
-            self.seed_workbench(&state);
-        }
+        self.seed_workbench(&state);
         let bytes = frames_bytes(&folder);
         self.session = Some(Attached { doc: st.doc.id, name, folder, state, bytes });
         self.last_revision = st.revision;
         self.last_observed = st.revision;
         self.last_frame = None;
         self.last_capture = None;
-        self.save()?;
         self.log(if resumed > 0 {
             crate::i18n::fmt(tl!("Resumed session: {count} frame(s) already captured."), &[("count", &resumed.to_string())])
         } else {
@@ -516,12 +536,13 @@ impl Recorder {
                 self.export_notified = false;
             }
             if let Err(e) = self.attach(app) {
-                self.log(crate::i18n::fmt(tl!("Cannot start: {error}"), &[("error", &e)]));
+                self.log_error(crate::i18n::fmt(tl!("Cannot start: {error}"), &[("error", &e)]));
                 return;
             }
             self.recording = true;
             // The first frame shows where the session (re)starts.
             self.pending_capture = true;
+            self.pending_doc = app.session.active().map(|st| st.doc.id);
             self.log(tl!("Recording started."));
         } else {
             // Flush a revision still waiting in the debounce so Stop ends on the final artwork.
@@ -555,14 +576,14 @@ impl Recorder {
                             self.last_frame = Some(frame);
                             self.last_revision = self.last_revision.max(revision);
                             if let Err(e) = self.save() {
-                                self.log(e);
+                                self.log_error(e);
                             }
                             self.log(crate::i18n::fmt(tl!("Captured frame {n}."), &[("n", &n.to_string())]));
                         }
                         Ok(FrameDone::Unchanged) => {
                             self.last_revision = self.last_revision.max(revision);
                         }
-                        Err(e) => self.log(crate::i18n::fmt(tl!("Frame {n} failed: {error}"), &[("n", &n.to_string()), ("error", &e)])),
+                        Err(e) => self.log_error(crate::i18n::fmt(tl!("Frame {n} failed: {error}"), &[("n", &n.to_string()), ("error", &e)])),
                     }
                 }
             }
@@ -614,7 +635,7 @@ impl Recorder {
                 self.capture = Some((n, st.revision, slot));
                 self.last_capture = None;
             }
-            Err(e) => self.log(crate::i18n::fmt(tl!("Could not start the frame worker: {error}"), &[("error", &e.to_string())])),
+            Err(e) => self.log_error(crate::i18n::fmt(tl!("Could not start the frame worker: {error}"), &[("error", &e.to_string())])),
         }
     }
 
@@ -677,7 +698,7 @@ impl Recorder {
                     tl!("Output"),
                     &mut output_mode,
                     &[("full", tl!("Full clip only")), ("sped", tl!("Sped clip only")), ("both", tl!("Both clips"))],
-                    tl!("Full plays every frame at playback FPS; sped fits them to the chosen length. Both is the default."),
+                    tl!("Full plays every frame at playback FPS; sped fits them to the chosen length. Full clip is the default."),
                 ) {
                     changed = true;
                 }
@@ -804,11 +825,11 @@ impl Recorder {
                     s.state.output_mode = output_mode;
                 }
                 if let Err(e) = self.save() {
-                    self.log(e);
+                    self.log_error(e);
                 }
             }
             if clean_now && let Err(e) = self.clear_frames() {
-                self.log(e);
+                self.log_error(e);
             }
         }
         if self.dev_open {
@@ -831,12 +852,12 @@ impl Recorder {
             return;
         }
         let Some(s) = &self.session else {
-            self.log(tl!("Start or resume a session first."));
+            self.log_error(tl!("Start or resume a session first."));
             return;
         };
         let frames = s.state.frame_count;
         if frames < 2 {
-            self.log(tl!("Capture at least two frames before exporting."));
+            self.log_error(tl!("Capture at least two frames before exporting."));
             return;
         }
         let size = app.session.documents().iter().find(|d| d.doc.id == s.doc).map(|d| d.doc.bounds()).map(|b| (b.width().max(1), b.height().max(1)));
@@ -848,19 +869,20 @@ impl Recorder {
             height: h,
             playback_fps: state.playback_fps.max(1),
             // Natural mode plays each frame once at the playback FPS — no duplicated frames.
-            target_seconds: if state.length_mode == "natural" { frames as f32 / state.playback_fps.max(1) as f32 } else { state.target_seconds.max(0.1) },
+            target_seconds: effective_target(state, frames),
             hold_seconds: state.hold_seconds.max(0.0),
             preview_seconds: state.preview_seconds.max(0.0),
             crf: if state.quality == "high" { 18 } else { 23 },
         };
         let folder = s.folder.clone();
         let auto_clean = state.auto_clean;
+        let open_after = state.open_after_export;
         let output_mode = state.output_mode.clone();
         // Each export gets its own folder so re-exporting never overwrites the previous videos.
         let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis();
         let export_folder = folder.join("exports").join(stamp.to_string());
         if let Err(e) = std::fs::create_dir_all(&export_folder) {
-            self.log(crate::i18n::fmt(tl!("Could not create the export folder: {error}"), &[("error", &e.to_string())]));
+            self.log_error(crate::i18n::fmt(tl!("Could not create the export folder: {error}"), &[("error", &e.to_string())]));
             return;
         }
         let sped_name = opts.sped_name();
@@ -894,6 +916,7 @@ impl Recorder {
         match spawned {
             Ok(_) => {
                 self.cleanup = auto_clean.then_some(ExportCleanup { folder: export_folder.clone(), up_to: frames, doc: s.doc });
+                self.export_open_video = open_after;
                 self.export_notified = false;
                 self.last_export = Some(export_folder.clone());
                 self.last_export_video = Some(export_folder.join(primary));
@@ -903,7 +926,7 @@ impl Recorder {
                 ));
                 self.export = Some(status);
             }
-            Err(e) => self.log(crate::i18n::fmt(tl!("Could not start the export: {error}"), &[("error", &e.to_string())])),
+            Err(e) => self.log_error(crate::i18n::fmt(tl!("Could not start the export: {error}"), &[("error", &e.to_string())])),
         }
     }
 }
@@ -1098,7 +1121,7 @@ fn ffmpeg_jobs(opts: ExportOptions, out_folder: &Path, mode: &str) -> Vec<(Strin
         }
         let main = next_input;
         // The main sequence needs its own rate; a leading -framerate would apply to the preview input.
-        args.extend(["-framerate", &rate, "-i", "frame_%06d.jpg"].iter().map(|s| s.to_string()));
+        args.extend(["-frames:v", &opts.frames.to_string(), "-framerate", &rate, "-i", "frame_%06d.jpg"].iter().map(|s| s.to_string()));
         next_input += 1;
         // `tpad` after `concat` silently emits no extra frames, so the hold is a third explicit
         // input of the same finished frame.
@@ -1223,6 +1246,7 @@ pub fn menu(app: &mut PhotocraftApp, id: &str, params: &Value) -> Option<Result<
             return Some(Err(e));
         }
         r.pending_capture = true;
+        r.pending_doc = app.session.active().map(|st| st.doc.id);
     } else if params.get("export").and_then(Value::as_bool) == Some(true) {
         if let Err(e) = r.attach(app) {
             return Some(Err(e));
@@ -1244,8 +1268,10 @@ pub fn menu(app: &mut PhotocraftApp, id: &str, params: &Value) -> Option<Result<
 
 /// Start a requested frame once the previous one is written.
 fn take_pending(r: &mut Recorder, app: &PhotocraftApp, ctx: &egui::Context) {
-    if r.pending_capture && r.capture.is_none() {
+    let active = app.session.active().map(|st| st.doc.id);
+    if r.pending_capture && r.capture.is_none() && r.pending_doc.is_none_or(|doc| Some(doc) == active) {
         r.pending_capture = false;
+        r.pending_doc = None;
         r.tick(app, ctx, true);
     }
 }
@@ -1254,17 +1280,22 @@ fn take_pending(r: &mut Recorder, app: &PhotocraftApp, ctx: &egui::Context) {
 pub fn tick(app: &mut PhotocraftApp, ctx: &egui::Context) {
     let handle = Timelapse::handle(app);
     let mut r = lock(&handle);
+    // Collect a finished frame first: a tab switch must not hide a worker result that arrived
+    // on this same frame.
+    r.tick(app, ctx, false);
     let active = app.session.active();
     let active_id = active.as_ref().map(|st| st.doc.id);
-    // A frame worker may still be writing to the old document's folder; finish it before switching.
+    // A frame worker may still be writing to the old document's folder; defer the switch.
+    let mut switching = false;
     if r.recording && r.session.as_ref().is_some_and(|s| Some(s.doc) != active_id) {
-        if r.capture.is_some() {
-            return;
+        switching = true;
+        if r.capture.is_none() {
+            r.stop_recording();
+            r.log(tl!("Recording stopped because the recorded document is no longer active."));
+            switching = false;
         }
-        r.stop_recording();
-        r.log(tl!("Recording stopped because the recorded document is no longer active."));
     }
-    if r.capture.is_none() && r.auto_start_checked != active_id {
+    if r.capture.is_none() && !switching && r.auto_start_checked != active_id {
         r.auto_start_checked = active_id;
         // Reopening a saved document must load its session even when auto-start is off: otherwise
         // the panel shows "no session" and Clean frames stays disabled until Start is pressed.
@@ -1280,7 +1311,6 @@ pub fn tick(app: &mut PhotocraftApp, ctx: &egui::Context) {
             r.set_recording(app, true);
         }
     }
-    r.tick(app, ctx, false);
     r.finish_export(app);
     take_pending(&mut r, app, ctx);
     let exporting = r.export.as_ref().is_some_and(|e| !lock_status(e).1);
@@ -1301,13 +1331,18 @@ fn pick(ui: &mut egui::Ui, label: &'static str, value: &mut String, options: &[(
 
 fn clock(secs: f64) -> String {
     let secs = secs.max(0.0).round() as u64;
-    format!("{:02}:{:02}", (secs / 60) % 60, secs % 60)
+    if secs >= 3600 { format!("{:02}:{:02}:{:02}", secs / 3600, (secs / 60) % 60, secs % 60) } else { format!("{:02}:{:02}", secs / 60, secs % 60) }
+}
+
+/// The target the exporter actually uses, shared by the job builder and the mini-bar readout.
+fn effective_target(state: &SessionFile, frames: u32) -> f32 {
+    if state.length_mode == "natural" { frames as f32 / state.playback_fps.max(1) as f32 } else { state.target_seconds.max(0.1) }
 }
 
 /// Length of the clip the current settings will produce: the full clip plays every frame at
 /// playback FPS, while a sped-only export uses the chosen target length.
 fn clip_seconds(state: &SessionFile, frames: u32) -> f64 {
-    if state.output_mode == "sped" { f64::from(state.target_seconds.max(0.1)) } else { f64::from(frames) / f64::from(state.playback_fps.max(1)) }
+    f64::from(effective_target(state, frames))
 }
 
 /// Draws the dockable panel body. Recording runs in [`tick`], so closing the panel never stops it.
@@ -1329,7 +1364,7 @@ pub fn panel(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
         let s = lock_status(e);
         s.1 && s.2
     });
-    let errors = r.log.iter().filter(|line| line.contains("failed") || line.contains("Could not") || line.contains("Cannot")).count();
+    let errors = r.error_count;
 
     ui.vertical(|ui| {
         // Data rows: icons keep the labels short, and the name truncates in a narrow dock.
@@ -1374,7 +1409,7 @@ pub fn panel(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
             } else {
                 (tl!("Export"), "image", tl!("Render the video with the current settings."))
             };
-            let ready = frames >= 2 && (!exporting || exported_ok);
+            let ready = (exported_ok || frames >= 2) && !exporting;
             ui.add_enabled_ui(ready, |ui| {
                 let button = craft::ui::buttons::Button::new(label).icon(IconSpec::svg(IconId::new(icon))).show(ui);
                 if button.response.on_hover_text(tip).clicked() {
@@ -1742,6 +1777,7 @@ mod tests {
         state.playback_fps = 24;
         assert!((clip_seconds(&state, 214) - 214.0 / 24.0).abs() < 0.001);
         state.output_mode = "sped".into();
+        state.length_mode = "custom".into();
         state.target_seconds = 30.0;
         assert_eq!(clip_seconds(&state, 214), 30.0);
     }
