@@ -4,3 +4,17 @@ reviews:
     # Dependabot bumps are checked by CI; skip CodeRabbit reviews on them.
     ignore_usernames:
       - "dependabot[bot]"
+    # Each push after the first review costs credits; review only the first push unless asked.
+    auto_incremental_review: false
+  # Only review the timelapse branch's own files, not the whole PhotoCraft tree.
+  path_filters:
+    - "crates/ui-egui/src/timelapse.rs"
+    - "crates/ui-egui/src/panels/registry.rs"
+    - "crates/ui-egui/src/app/frame.rs"
+    - "crates/ui-egui/src/lib.rs"
+    - "crates/ui-egui/src/menu_catalog.rs"
+    - "crates/ui-egui/src/menus/invoke.rs"
+    - "crates/ui-egui/src/menus/items.rs"
+    - "crates/ui-egui/src/menus/state.rs"
+    - "crates/engine-core/src/shell_commands.rs"
+    - "ux/ui/timelapse-panel/**"
