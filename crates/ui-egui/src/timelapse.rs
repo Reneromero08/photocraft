@@ -1321,8 +1321,9 @@ pub fn tick(app: &mut PhotocraftApp, ctx: &egui::Context) {
         if saved && let Err(e) = r.attach(app) {
             r.log(e);
         }
-        if r.session.as_ref().is_some_and(|s| s.state.auto_start) {
-            let _ = r.set_recording(app, true);
+        let auto_start = r.session.as_ref().is_some_and(|s| s.state.auto_start);
+        if auto_start && let Err(e) = r.set_recording(app, true) {
+            r.log_error(e);
         }
     }
     r.finish_export(app);
