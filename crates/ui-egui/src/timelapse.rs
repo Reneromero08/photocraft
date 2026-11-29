@@ -537,7 +537,6 @@ impl Recorder {
             }
             if let Err(e) = self.attach(app) {
                 let msg = crate::i18n::fmt(tl!("Cannot start: {error}"), &[("error", &e)]);
-                self.log_error(msg.clone());
                 return Err(msg);
             }
             self.recording = true;
@@ -856,13 +855,11 @@ impl Recorder {
         }
         let Some(s) = &self.session else {
             let msg = tl!("Start or resume a session first.").to_string();
-            self.log_error(msg.clone());
             return Err(msg);
         };
         let frames = s.state.frame_count;
         if frames < 2 {
             let msg = tl!("Capture at least two frames before exporting.").to_string();
-            self.log_error(msg.clone());
             return Err(msg);
         }
         let size = app.session.documents().iter().find(|d| d.doc.id == s.doc).map(|d| d.doc.bounds()).map(|b| (b.width().max(1), b.height().max(1)));
@@ -888,7 +885,6 @@ impl Recorder {
         let export_folder = folder.join("exports").join(stamp.to_string());
         if let Err(e) = std::fs::create_dir_all(&export_folder) {
             let msg = crate::i18n::fmt(tl!("Could not create the export folder: {error}"), &[("error", &e.to_string())]);
-            self.log_error(msg.clone());
             return Err(msg);
         }
         let sped_name = opts.sped_name();
@@ -935,7 +931,6 @@ impl Recorder {
             }
             Err(e) => {
                 let msg = crate::i18n::fmt(tl!("Could not start the export: {error}"), &[("error", &e.to_string())]);
-                self.log_error(msg.clone());
                 return Err(msg);
             }
         }
@@ -1254,6 +1249,7 @@ pub fn menu(app: &mut PhotocraftApp, id: &str, params: &Value) -> Option<Result<
     if let Some(on) = params.get("record").and_then(Value::as_bool) {
         r.open = true;
         if let Err(e) = r.set_recording(app, on) {
+            r.log_error(e.clone());
             return Some(Err(e));
         }
     } else if params.get("capture").and_then(Value::as_bool) == Some(true) {
@@ -1268,6 +1264,7 @@ pub fn menu(app: &mut PhotocraftApp, id: &str, params: &Value) -> Option<Result<
         }
         r.open = true;
         if let Err(e) = r.start_export(app) {
+            r.log_error(e.clone());
             return Some(Err(e));
         }
     } else {
