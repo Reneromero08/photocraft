@@ -19,6 +19,16 @@ use super::{DOCUMENT_ITEM, PhotocraftApp, TOP_MENUS, UI_COMMANDS};
 /// the parity report ([`crate::parity`]). The command gate asks this for every command a pass
 /// resolves, framework commands included, so the hash lookups and prefix tests come first and
 /// the scans of the bridged rows and the workspace commands last.
+#[cfg(not(target_arch = "wasm32"))]
+fn timelapse_live(id: &str) -> bool {
+    crate::timelapse::handles(id)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn timelapse_live(_id: &str) -> bool {
+    false
+}
+
 pub fn is_live(id: &str) -> bool {
     static UI_IDS: std::sync::OnceLock<std::collections::HashSet<&'static str>> = std::sync::OnceLock::new();
     photocraft_engine::commands::find(id).is_some()
@@ -34,7 +44,7 @@ pub fn is_live(id: &str) -> bool {
         || crate::view_cmds::handles(id)
         || crate::shortcut_dispatch::is_bridged(id)
         || crate::workspace_ui::handles(id)
-        || (cfg!(not(target_arch = "wasm32")) && crate::timelapse::handles(id))
+        || timelapse_live(id)
 }
 
 /// Commands outside the catalogue that belong right after a catalogue item: `(id, after)`.

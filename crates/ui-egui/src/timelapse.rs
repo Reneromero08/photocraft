@@ -311,7 +311,6 @@ impl Recorder {
         self.recording = false;
     }
 
-
     /// Apply the export result once: announce it, optionally open the video, and clean only on
     /// success. The pending flags clear either way so a later export cannot inherit them.
     fn finish_export(&mut self, app: &PhotocraftApp) {
@@ -324,7 +323,9 @@ impl Recorder {
             let open = self.session.as_ref().is_some_and(|s| s.state.open_after_export);
             if open && let Some(folder) = &self.last_export {
                 let video = self.last_export.as_ref().unwrap_or(folder).join("full_timelapse.mp4").to_string_lossy().into_owned();
-                if let Some(open_url) = &app.services.open_url && let Err(e) = open_url(&video) {
+                if let Some(open_url) = &app.services.open_url
+                    && let Err(e) = open_url(&video)
+                {
                     self.log(crate::i18n::fmt(tl!("Could not open the video: {error}"), &[("error", &e)]));
                 }
             }
@@ -368,10 +369,13 @@ impl Recorder {
         }
         let path = st.path.as_deref().ok_or_else(|| tl!("Save the document first: frames are stored next to its file.").to_string())?;
         let (folder, name) = session_folder(Path::new(path)).ok_or_else(|| tl!("Could not work out a folder next to the document.").to_string())?;
-        std::fs::create_dir_all(&folder).map_err(|e| crate::i18n::fmt(tl!("Could not create {folder}: {error}"), &[("folder", &folder.display().to_string()), ("error", &e.to_string())]))?;
+        std::fs::create_dir_all(&folder).map_err(|e| {
+            crate::i18n::fmt(tl!("Could not create {folder}: {error}"), &[("folder", &folder.display().to_string()), ("error", &e.to_string())])
+        })?;
         let file = folder.join("session.json");
         let mut state = match std::fs::read_to_string(&file) {
-            Ok(text) => serde_json::from_str::<SessionFile>(&text).map_err(|e| crate::i18n::fmt(tl!("session.json is unreadable ({error}); move it aside to start over."), &[("error", &e.to_string())]))?,
+            Ok(text) => serde_json::from_str::<SessionFile>(&text)
+                .map_err(|e| crate::i18n::fmt(tl!("session.json is unreadable ({error}); move it aside to start over."), &[("error", &e.to_string())]))?,
             Err(_) => SessionFile::fresh(),
         };
         // Never overwrite frames a stale count doesn't know about.
@@ -397,7 +401,8 @@ impl Recorder {
     fn save(&self) -> Result<(), String> {
         let Some(s) = &self.session else { return Ok(()) };
         let text = serde_json::to_string_pretty(&s.state).map_err(|e| e.to_string())?;
-        std::fs::write(s.folder.join("session.json"), text).map_err(|e| crate::i18n::fmt(tl!("Could not write session.json: {error}"), &[("error", &e.to_string())]))
+        std::fs::write(s.folder.join("session.json"), text)
+            .map_err(|e| crate::i18n::fmt(tl!("Could not write session.json: {error}"), &[("error", &e.to_string())]))
     }
 
     fn set_recording(&mut self, app: &PhotocraftApp, on: bool) {
@@ -526,92 +531,157 @@ impl Recorder {
                 ui.horizontal(|ui| {
                     ui.label(tl!("Interval"));
                     let field = ui.push_id("timelapse-interval", |ui| ui.add(DragValue::new(&mut interval).range(0.0..=3600.0).suffix("s")));
-                    if field.inner.on_hover_text(tl!("Minimum quiet seconds before a new frame. 0 = one frame per edit.")).changed() { changed = true; }
+                    if field.inner.on_hover_text(tl!("Minimum quiet seconds before a new frame. 0 = one frame per edit.")).changed() {
+                        changed = true;
+                    }
                 });
                 ui.horizontal(|ui| {
                     ui.label(tl!("Reference prefix"));
                     let field = ui.push_id("timelapse-ref-tag", |ui| ui.add(TextEdit::singleline(&mut tag).hint_text("REF_").desired_width(140.0)));
-                    if field.inner.on_hover_text(tl!("Layers or groups starting with this prefix are hidden in every frame.")).changed() { changed = true; }
+                    if field.inner.on_hover_text(tl!("Layers or groups starting with this prefix are hidden in every frame.")).changed() {
+                        changed = true;
+                    }
                 });
-                if ui.checkbox(&mut auto_start, tl!("Record automatically")).on_hover_text(tl!("Start recording when a saved document is opened. Off by default.")).changed() {
+                if ui
+                    .checkbox(&mut auto_start, tl!("Record automatically"))
+                    .on_hover_text(tl!("Start recording when a saved document is opened. Off by default."))
+                    .changed()
+                {
                     changed = true;
                 }
                 ui.separator();
                 let resolution_label = match resolution.as_str() {
-                    "720" => tl!("720p"), "1080" => tl!("1080p"), "1440" => tl!("1440p"), _ => tl!("Original"),
+                    "720" => tl!("720p"),
+                    "1080" => tl!("1080p"),
+                    "1440" => tl!("1440p"),
+                    _ => tl!("Original"),
                 };
-                egui::ComboBox::from_label(tl!("Resolution")).selected_text(resolution_label).show_ui(ui, |ui| {
-                    for (id, label) in [("original", tl!("Original")), ("720", tl!("720p")), ("1080", tl!("1080p")), ("1440", tl!("1440p"))] {
-                        if ui.selectable_value(&mut resolution, id.to_string(), label).changed() {
-                            changed = true;
-                        }
-                    }
-                }).response.on_hover_text(tl!("Limits the short side; the artboard's ratio is kept and frames are never enlarged."));
-                let output_label = match output_mode.as_str() {
-                    "sped" => tl!("Sped clip only"), "full" => tl!("Full clip only"), _ => tl!("Both clips"),
-                };
-                egui::ComboBox::from_label(tl!("Output")).selected_text(output_label).show_ui(ui, |ui| {
-                    for (id, label) in [("both", tl!("Both clips")), ("sped", tl!("Sped clip only")), ("full", tl!("Full clip only"))] {
-                        if ui.selectable_value(&mut output_mode, id.to_string(), label).changed() { changed = true; }
-                    }
-                }).response.on_hover_text(tl!("Full plays every frame at playback FPS; sped fits them to the chosen length. Both is the default."));
-                if output_mode != "full" {
-                let mode_label = match length_mode.as_str() {
-                    "natural" => tl!("Natural — frames at playback FPS"),
-                    "15" => tl!("15 s"),
-                    "30" => tl!("30 s"),
-                    "60" => tl!("60 s"),
-                    _ => tl!("Custom length"),
-                };
-                egui::ComboBox::from_label(tl!("Length")).selected_text(mode_label).show_ui(ui, |ui| {
-                    for (id, label) in [
-                        ("natural", tl!("Natural — frames at playback FPS")),
-                        ("15", tl!("15 s")),
-                        ("30", tl!("30 s")),
-                        ("60", tl!("60 s")),
-                        ("custom", tl!("Custom length")),
-                    ] {
-                        if ui.selectable_value(&mut length_mode, id.to_string(), label).changed() {
-                            if let Ok(seconds) = id.parse::<f32>() {
-                                target = seconds;
+                egui::ComboBox::from_label(tl!("Resolution"))
+                    .selected_text(resolution_label)
+                    .show_ui(ui, |ui| {
+                        for (id, label) in [("original", tl!("Original")), ("720", tl!("720p")), ("1080", tl!("1080p")), ("1440", tl!("1440p"))] {
+                            if ui.selectable_value(&mut resolution, id.to_string(), label).changed() {
+                                changed = true;
                             }
-                            changed = true;
                         }
+                    })
+                    .response
+                    .on_hover_text(tl!("Limits the short side; the artboard's ratio is kept and frames are never enlarged."));
+                let output_label = match output_mode.as_str() {
+                    "sped" => tl!("Sped clip only"),
+                    "full" => tl!("Full clip only"),
+                    _ => tl!("Both clips"),
+                };
+                egui::ComboBox::from_label(tl!("Output"))
+                    .selected_text(output_label)
+                    .show_ui(ui, |ui| {
+                        for (id, label) in [("both", tl!("Both clips")), ("sped", tl!("Sped clip only")), ("full", tl!("Full clip only"))] {
+                            if ui.selectable_value(&mut output_mode, id.to_string(), label).changed() {
+                                changed = true;
+                            }
+                        }
+                    })
+                    .response
+                    .on_hover_text(tl!("Full plays every frame at playback FPS; sped fits them to the chosen length. Both is the default."));
+                if output_mode != "full" {
+                    let mode_label = match length_mode.as_str() {
+                        "natural" => tl!("Natural — frames at playback FPS"),
+                        "15" => tl!("15 s"),
+                        "30" => tl!("30 s"),
+                        "60" => tl!("60 s"),
+                        _ => tl!("Custom length"),
+                    };
+                    egui::ComboBox::from_label(tl!("Length"))
+                        .selected_text(mode_label)
+                        .show_ui(ui, |ui| {
+                            for (id, label) in [
+                                ("natural", tl!("Natural — frames at playback FPS")),
+                                ("15", tl!("15 s")),
+                                ("30", tl!("30 s")),
+                                ("60", tl!("60 s")),
+                                ("custom", tl!("Custom length")),
+                            ] {
+                                if ui.selectable_value(&mut length_mode, id.to_string(), label).changed() {
+                                    if let Ok(seconds) = id.parse::<f32>() {
+                                        target = seconds;
+                                    }
+                                    changed = true;
+                                }
+                            }
+                        })
+                        .response
+                        .on_hover_text(tl!("Natural plays each frame once at playback FPS; 15/30/60 s only speed frames up, never stretch them."));
+                    if length_mode != "natural" && length_mode != "15" && length_mode != "30" && length_mode != "60" {
+                        ui.horizontal(|ui| {
+                            ui.label(tl!("Target length"));
+                            if ui.add(DragValue::new(&mut target).range(1.0..=3600.0).suffix("s")).changed() {
+                                changed = true;
+                            }
+                        });
                     }
-                }).response.on_hover_text(tl!("Natural plays each frame once at playback FPS; 15/30/60 s only speed frames up, never stretch them."));
-                if length_mode != "natural" && length_mode != "15" && length_mode != "30" && length_mode != "60" {
-                    ui.horizontal(|ui| {
-                        ui.label(tl!("Target length"));
-                        if ui.add(DragValue::new(&mut target).range(1.0..=3600.0).suffix("s")).changed() { changed = true; }
-                    });
-                }
                 }
                 ui.horizontal(|ui| {
                     ui.label(tl!("Playback FPS"));
-                    if ui.add(DragValue::new(&mut fps).range(1..=60)).on_hover_text(tl!("Frames per second in the video. Raising it makes the clip shorter and smoother.")).changed() { changed = true; }
+                    if ui
+                        .add(DragValue::new(&mut fps).range(1..=60))
+                        .on_hover_text(tl!("Frames per second in the video. Raising it makes the clip shorter and smoother."))
+                        .changed()
+                    {
+                        changed = true;
+                    }
                 });
                 ui.horizontal(|ui| {
                     ui.label(tl!("Hold final frame"));
-                    if ui.add(DragValue::new(&mut hold).range(0.0..=30.0).suffix("s")).on_hover_text(tl!("Keeps the finished artwork on screen at the end so viewers can see it.")).changed() { changed = true; }
+                    if ui
+                        .add(DragValue::new(&mut hold).range(0.0..=30.0).suffix("s"))
+                        .on_hover_text(tl!("Keeps the finished artwork on screen at the end so viewers can see it."))
+                        .changed()
+                    {
+                        changed = true;
+                    }
                 });
                 ui.horizontal(|ui| {
                     ui.label(tl!("Show finished frame first"));
-                    if ui.add(DragValue::new(&mut preview).range(0.0..=30.0).suffix("s")).on_hover_text(tl!("Opens the video on the finished artwork before playing the process.")).changed() { changed = true; }
+                    if ui
+                        .add(DragValue::new(&mut preview).range(0.0..=30.0).suffix("s"))
+                        .on_hover_text(tl!("Opens the video on the finished artwork before playing the process."))
+                        .changed()
+                    {
+                        changed = true;
+                    }
                 });
                 let quality_label = if quality == "high" { tl!("High") } else { tl!("Standard") };
-                egui::ComboBox::from_label(tl!("Quality")).selected_text(quality_label).show_ui(ui, |ui| {
-                    if ui.selectable_value(&mut quality, "standard".to_string(), tl!("Standard")).changed() { changed = true; }
-                    if ui.selectable_value(&mut quality, "high".to_string(), tl!("High")).changed() { changed = true; }
-                }).response.on_hover_text(tl!("H.264 quality: Standard is smaller, High keeps fine lines and gradients."));
-                if ui.checkbox(&mut open_after, tl!("Open video after export")).on_hover_text(tl!("Launch the finished MP4 in the system video player when rendering completes.")).changed() {
+                egui::ComboBox::from_label(tl!("Quality"))
+                    .selected_text(quality_label)
+                    .show_ui(ui, |ui| {
+                        if ui.selectable_value(&mut quality, "standard".to_string(), tl!("Standard")).changed() {
+                            changed = true;
+                        }
+                        if ui.selectable_value(&mut quality, "high".to_string(), tl!("High")).changed() {
+                            changed = true;
+                        }
+                    })
+                    .response
+                    .on_hover_text(tl!("H.264 quality: Standard is smaller, High keeps fine lines and gradients."));
+                if ui
+                    .checkbox(&mut open_after, tl!("Open video after export"))
+                    .on_hover_text(tl!("Launch the finished MP4 in the system video player when rendering completes."))
+                    .changed()
+                {
                     changed = true;
                 }
-                if ui.checkbox(&mut clean, tl!("Auto-clean frames after export")).on_hover_text(tl!("Delete captured frames after a successful export. Videos are kept.")).changed() {
+                if ui
+                    .checkbox(&mut clean, tl!("Auto-clean frames after export"))
+                    .on_hover_text(tl!("Delete captured frames after a successful export. Videos are kept."))
+                    .changed()
+                {
                     changed = true;
                 }
                 ui.separator();
                 ui.add_enabled_ui(has_session, |ui| {
-                    if ui.button(tl!("Clean frames now")).on_hover_text(tl!("Delete captured frames now, keeping any exported videos.")).clicked() { clean_now = true; }
+                    if ui.button(tl!("Clean frames now")).on_hover_text(tl!("Delete captured frames now, keeping any exported videos.")).clicked() {
+                        clean_now = true;
+                    }
                 });
             });
             if changed {
@@ -647,7 +717,9 @@ impl Recorder {
                     s.state.open_after_export = open_after;
                     s.state.output_mode = output_mode;
                 }
-                if let Err(e) = self.save() { self.log(e); }
+                if let Err(e) = self.save() {
+                    self.log(e);
+                }
             }
             if clean_now && let Err(e) = self.clear_frames() {
                 self.log(e);
@@ -690,11 +762,7 @@ impl Recorder {
             height: h,
             playback_fps: state.playback_fps.max(1),
             // Natural mode plays each frame once at the playback FPS — no duplicated frames.
-            target_seconds: if state.length_mode == "natural" {
-                frames as f32 / state.playback_fps.max(1) as f32
-            } else {
-                state.target_seconds.max(0.1)
-            },
+            target_seconds: if state.length_mode == "natural" { frames as f32 / state.playback_fps.max(1) as f32 } else { state.target_seconds.max(0.1) },
             hold_seconds: state.hold_seconds.max(0.0),
             preview_seconds: state.preview_seconds.max(0.0),
             crf: if state.quality == "high" { 18 } else { 23 },
@@ -741,7 +809,10 @@ impl Recorder {
                 self.export_notified = false;
                 self.last_export = Some(export_folder.clone());
                 self.last_export_video = Some(export_folder.join(primary));
-                self.log(crate::i18n::fmt(tl!("Exporting {frames} frames at {width}×{height}."), &[("frames", &frames.to_string()), ("width", &w.to_string()), ("height", &h.to_string())]));
+                self.log(crate::i18n::fmt(
+                    tl!("Exporting {frames} frames at {width}×{height}."),
+                    &[("frames", &frames.to_string()), ("width", &w.to_string()), ("height", &h.to_string())],
+                ));
                 self.export = Some(status);
             }
             Err(e) => self.log(crate::i18n::fmt(tl!("Could not start the export: {error}"), &[("error", &e.to_string())])),
@@ -854,8 +925,10 @@ fn write_frame(frame: &Document, path: &Path) -> Result<u64, String> {
     let bytes = photocraft_io::export(&frame, "jpg", &opts).map_err(|e| e.to_string())?.bytes;
     // Write beside the target and rename, so an interrupted write never leaves a broken frame.
     let tmp = path.with_extension("jpg.part");
-    std::fs::write(&tmp, &bytes).map_err(|e| crate::i18n::fmt(tl!("write {path}: {error}"), &[("path", &tmp.display().to_string()), ("error", &e.to_string())]))?;
-    std::fs::rename(&tmp, path).map_err(|e| crate::i18n::fmt(tl!("rename to {path}: {error}"), &[("path", &path.display().to_string()), ("error", &e.to_string())]))?;
+    std::fs::write(&tmp, &bytes)
+        .map_err(|e| crate::i18n::fmt(tl!("write {path}: {error}"), &[("path", &tmp.display().to_string()), ("error", &e.to_string())]))?;
+    std::fs::rename(&tmp, path)
+        .map_err(|e| crate::i18n::fmt(tl!("rename to {path}: {error}"), &[("path", &path.display().to_string()), ("error", &e.to_string())]))?;
     Ok(bytes.len() as u64)
 }
 
@@ -901,18 +974,17 @@ impl ExportOptions {
     }
 
     fn sped_name(&self) -> String {
-        if self.target_seconds < 1.0 {
-            "sped_up_natural.mp4".to_string()
-        } else {
-            format!("sped_up_{}s.mp4", self.target_seconds.round() as u32)
-        }
+        if self.target_seconds < 1.0 { "sped_up_natural.mp4".to_string() } else { format!("sped_up_{}s.mp4", self.target_seconds.round() as u32) }
     }
 }
 
 /// The two runs: the full clip at playback FPS and the whole session fitted to the target length.
 /// A preview of the finished frame is prepended and the final frame is held, both via ffmpeg filters.
 fn ffmpeg_jobs(opts: ExportOptions, out_folder: &Path, mode: &str) -> Vec<(String, Vec<String>)> {
-    let fit = format!("scale={}:{}:force_original_aspect_ratio=decrease,pad={}:{}:(ow-iw)/2:(oh-ih)/2:white,setsar=1", opts.width, opts.height, opts.width, opts.height);
+    let fit = format!(
+        "scale={}:{}:force_original_aspect_ratio=decrease,pad={}:{}:(ow-iw)/2:(oh-ih)/2:white,setsar=1",
+        opts.width, opts.height, opts.width, opts.height
+    );
     let hold = opts.hold_seconds.max(0.0);
     let preview = opts.preview_seconds.max(0.0);
     // Never play slower than the playback FPS: that would duplicate frames and stretch a short
@@ -923,8 +995,7 @@ fn ffmpeg_jobs(opts: ExportOptions, out_folder: &Path, mode: &str) -> Vec<(Strin
     let hold_len = format!("{hold:.3}");
     let last = opts.last_frame();
     let job = |rate: String, pts_rate: f64, extra: Vec<String>, out: &str| {
-        let mut args: Vec<String> = ["-y", "-hide_banner", "-loglevel", "error", "-framerate", &rate]
-            .iter().map(|s| s.to_string()).collect();
+        let mut args: Vec<String> = ["-y", "-hide_banner", "-loglevel", "error", "-framerate", &rate].iter().map(|s| s.to_string()).collect();
         let mut next_input = 0;
         if preview > 0.0 {
             args.extend(["-loop", "1", "-framerate", &playback, "-t", &preview_len, "-i", &last].iter().map(|s| s.to_string()));
@@ -962,12 +1033,7 @@ fn ffmpeg_jobs(opts: ExportOptions, out_folder: &Path, mode: &str) -> Vec<(Strin
         args
     };
     let full = job(playback.clone(), f64::from(opts.playback_fps), Vec::new(), &out_folder.join("full_timelapse.mp4").to_string_lossy());
-    let sped = job(
-        format!("{sped_rate:.3}"),
-        sped_rate,
-        vec!["-r".to_string(), playback.clone()],
-        &out_folder.join(opts.sped_name()).to_string_lossy(),
-    );
+    let sped = job(format!("{sped_rate:.3}"), sped_rate, vec!["-r".to_string(), playback.clone()], &out_folder.join(opts.sped_name()).to_string_lossy());
     match mode {
         "sped" => vec![(opts.sped_name(), sped)],
         "full" => vec![("full_timelapse.mp4".to_string(), full)],
@@ -1082,7 +1148,6 @@ fn take_pending(r: &mut Recorder, app: &PhotocraftApp, ctx: &egui::Context) {
     }
 }
 
-
 /// Runs the recorder every frame, whether or not its panel is showing.
 pub fn tick(app: &mut PhotocraftApp, ctx: &egui::Context) {
     let handle = Timelapse::handle(app);
@@ -1093,7 +1158,9 @@ pub fn tick(app: &mut PhotocraftApp, ctx: &egui::Context) {
         r.auto_start_checked = active_id;
         // Reopening a saved document must load its session even when auto-start is off: otherwise
         // the panel shows "no session" and Clean frames stays disabled until Start is pressed.
-        let saved = active.as_ref().and_then(|st| st.path.as_deref())
+        let saved = active
+            .as_ref()
+            .and_then(|st| st.path.as_deref())
             .and_then(|path| session_folder(Path::new(path)))
             .is_some_and(|(folder, _)| folder.join("session.json").is_file());
         if saved && let Err(e) = r.attach(app) {
@@ -1122,11 +1189,7 @@ fn clock(secs: f64) -> String {
 /// Length of the clip the current settings will produce: the full clip plays every frame at
 /// playback FPS, while a sped-only export uses the chosen target length.
 fn clip_seconds(state: &SessionFile, frames: u32) -> f64 {
-    if state.output_mode == "sped" {
-        f64::from(state.target_seconds.max(0.1))
-    } else {
-        f64::from(frames) / f64::from(state.playback_fps.max(1))
-    }
+    if state.output_mode == "sped" { f64::from(state.target_seconds.max(0.1)) } else { f64::from(frames) / f64::from(state.playback_fps.max(1)) }
 }
 
 /// Draws the dockable panel body. Recording runs in [`tick`], so closing the panel never stops it.
@@ -1144,7 +1207,10 @@ pub fn panel(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     let name = if name.chars().count() > 14 { format!("{}...", name.chars().take(12).collect::<String>()) } else { name };
     let clip = r.session.as_ref().map_or(0.0, |s| clip_seconds(&s.state, frames));
     let exporting = r.export.as_ref().is_some_and(|e| !lock_status(e).1);
-    let exported_ok = r.export.as_ref().is_some_and(|e| { let s = lock_status(e); s.1 && s.2 });
+    let exported_ok = r.export.as_ref().is_some_and(|e| {
+        let s = lock_status(e);
+        s.1 && s.2
+    });
     let errors = r.log.iter().filter(|line| line.contains("failed") || line.contains("Could not") || line.contains("Cannot")).count();
 
     ui.vertical(|ui| {
@@ -1194,18 +1260,20 @@ pub fn panel(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
             ui.add_enabled_ui(ready, |ui| {
                 let button = craft::ui::buttons::Button::new(label).icon(IconSpec::svg(IconId::new(icon))).show(ui);
                 if button.response.on_hover_text(tip).clicked() {
-                    if exported_ok { watch = true; } else { export = true; }
+                    if exported_ok {
+                        watch = true;
+                    } else {
+                        export = true;
+                    }
                 }
             });
-            let folder = craft::ui::buttons::IconButton::new(craft::behavior::IconId::new("folder"))
-                .label(tl!("Open frames folder"))
-                .id_salt("timelapse-folder");
+            let folder =
+                craft::ui::buttons::IconButton::new(craft::behavior::IconId::new("folder")).label(tl!("Open frames folder")).id_salt("timelapse-folder");
             if folder.show(ui).response.on_hover_text(tl!("Open the folder with frames, session.json and exports.")).clicked() {
                 reveal = true;
             }
-            let settings_button = craft::ui::buttons::IconButton::new(craft::behavior::IconId::new("settings"))
-                .label(tl!("Settings"))
-                .id_salt("timelapse-settings");
+            let settings_button =
+                craft::ui::buttons::IconButton::new(craft::behavior::IconId::new("settings")).label(tl!("Settings")).id_salt("timelapse-settings");
             if settings_button.show(ui).response.on_hover_text(tl!("Open the settings menu.")).clicked() {
                 settings = true;
             }
@@ -1216,9 +1284,7 @@ pub fn panel(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
             let (msg, done, ok) = lock_status(status).clone();
             ui.horizontal(|ui| {
                 if done {
-                    Icon::new(IconSpec::svg(IconId::new(if ok { "check" } else { "warning" })))
-                        .tone(if ok { Tone::Good } else { Tone::Bad })
-                        .show(ui);
+                    Icon::new(IconSpec::svg(IconId::new(if ok { "check" } else { "warning" }))).tone(if ok { Tone::Good } else { Tone::Bad }).show(ui);
                 }
                 ui.label(RichText::new(msg).color(if done && ok { t.text } else { t.text_dim }).size(11.0));
             });
@@ -1238,7 +1304,9 @@ pub fn panel(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     }
     if watch && let Some(video) = &r.last_export_video {
         let video = video.to_string_lossy().into_owned();
-        if let Some(open) = &app.services.open_url && let Err(e) = open(&video) {
+        if let Some(open) = &app.services.open_url
+            && let Err(e) = open(&video)
+        {
             r.log(crate::i18n::fmt(tl!("Could not open the video: {error}"), &[("error", &e)]));
         }
     }
@@ -1489,16 +1557,8 @@ mod tests {
 
     #[test]
     fn sped_up_job_fits_the_target_length() {
-        let opts = ExportOptions {
-            frames: 900,
-            width: 1920,
-            height: 1080,
-            playback_fps: 24,
-            target_seconds: 30.0,
-            hold_seconds: 0.0,
-            preview_seconds: 0.0,
-            crf: 23,
-        };
+        let opts =
+            ExportOptions { frames: 900, width: 1920, height: 1080, playback_fps: 24, target_seconds: 30.0, hold_seconds: 0.0, preview_seconds: 0.0, crf: 23 };
         let jobs = ffmpeg_jobs(opts, Path::new("."), "both");
         assert_eq!(jobs[1].1[jobs[1].1.iter().position(|a| a == "-framerate").unwrap() + 1], "30.000");
         assert!(jobs[0].1.contains(&"24".to_string()));
@@ -1592,16 +1652,8 @@ mod tests {
 
     #[test]
     fn output_mode_selects_only_the_requested_clips() {
-        let opts = ExportOptions {
-            frames: 24,
-            width: 640,
-            height: 640,
-            playback_fps: 24,
-            target_seconds: 1.0,
-            hold_seconds: 0.0,
-            preview_seconds: 0.0,
-            crf: 23,
-        };
+        let opts =
+            ExportOptions { frames: 24, width: 640, height: 640, playback_fps: 24, target_seconds: 1.0, hold_seconds: 0.0, preview_seconds: 0.0, crf: 23 };
         let out = Path::new("exports/1");
         let sped = ffmpeg_jobs(opts, out, "sped");
         assert_eq!(sped.len(), 1);
@@ -1616,32 +1668,16 @@ mod tests {
     fn a_short_session_is_not_stretched_to_the_target_length() {
         // 12 frames at 24 fps is half a second. A 30 s target must not slow it to 0.4 fps and
         // duplicate every frame; the clip stays natural-length.
-        let opts = ExportOptions {
-            frames: 12,
-            width: 640,
-            height: 640,
-            playback_fps: 24,
-            target_seconds: 30.0,
-            hold_seconds: 0.0,
-            preview_seconds: 0.0,
-            crf: 23,
-        };
+        let opts =
+            ExportOptions { frames: 12, width: 640, height: 640, playback_fps: 24, target_seconds: 30.0, hold_seconds: 0.0, preview_seconds: 0.0, crf: 23 };
         let jobs = ffmpeg_jobs(opts, Path::new("."), "both");
         assert_eq!(jobs[1].1[jobs[1].1.iter().position(|a| a == "-framerate").unwrap() + 1], "24.000");
     }
 
     #[test]
     fn preview_and_hold_are_rendered_by_ffmpeg() {
-        let opts = ExportOptions {
-            frames: 12,
-            width: 640,
-            height: 640,
-            playback_fps: 24,
-            target_seconds: 15.0,
-            hold_seconds: 2.0,
-            preview_seconds: 1.0,
-            crf: 18,
-        };
+        let opts =
+            ExportOptions { frames: 12, width: 640, height: 640, playback_fps: 24, target_seconds: 15.0, hold_seconds: 2.0, preview_seconds: 1.0, crf: 18 };
         let jobs = ffmpeg_jobs(opts, Path::new("."), "both");
         let full = &jobs[0].1;
         assert!(full.iter().any(|a| a == "frame_000012.jpg"), "preview is the finished frame");

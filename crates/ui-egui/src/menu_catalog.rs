@@ -806,7 +806,6 @@ pub static CATALOG: &[(&[&str], &str, Option<&str>, &str)] = &[
     (&["Window"], "Timeline", None, "window.panel.timeline"),
     (&["Window"], "Timelapse", None, "window.panel.timelapse"),
     (&["Window"], "Export Video…", None, "timelapse.exportWorkbench"),
-    (&[], "Timelapse Dev Overlay", Some("Ctrl+Shift+L"), "timelapse.devOverlay"),
     (&["Window"], "Tool Presets", None, "window.panel.toolPresets"),
     (&["Window"], "---", None, "---"),
     (&["Window"], "Options", None, "window.panel.options"),

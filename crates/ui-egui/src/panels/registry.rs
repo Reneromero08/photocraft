@@ -308,7 +308,16 @@ pub(crate) const LEGACY_GROUPS: &[(&str, &[&str])] = &[
     ("properties", &["properties", "adjustments"]),
     ("character", &["character", "paragraph"]),
     ("navigator", &["navigator", "histogram", "info"]),
-    ("history", &["history", "actions", "layerComps", #[cfg(not(target_arch = "wasm32"))] "timelapse"]),
+    (
+        "history",
+        &[
+            "history",
+            "actions",
+            "layerComps",
+            #[cfg(not(target_arch = "wasm32"))]
+            "timelapse",
+        ],
+    ),
     ("layers", &["layers", "channels", "paths"]),
     ("brushes", &["brushes"]),
 ];
