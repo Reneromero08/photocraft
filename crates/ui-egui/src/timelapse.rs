@@ -193,7 +193,8 @@ type ExportStatus = Arc<Mutex<(String, bool, bool, bool)>>;
 /// The exact export whose frames may be cleaned, so switching documents can't clean the wrong folder.
 #[derive(Clone)]
 struct ExportCleanup {
-    folder: PathBuf,
+    /// Session folder holding the captured frames (not the timestamped export folder).
+    source: PathBuf,
     up_to: u32,
     doc: DocId,
 }
@@ -400,9 +401,9 @@ impl Recorder {
             && cleanup_ok
             && let Some(cleanup) = self.cleanup.take()
         {
-            if let Err(e) = clean_frames(&cleanup.folder, Some(cleanup.up_to)) {
+            if let Err(e) = clean_frames(&cleanup.source, Some(cleanup.up_to)) {
                 self.log_error(e);
-            } else if self.session.as_ref().is_some_and(|s| s.doc == cleanup.doc && s.folder == cleanup.folder)
+            } else if self.session.as_ref().is_some_and(|s| s.doc == cleanup.doc && s.folder == cleanup.source)
                 && let Some(s) = &mut self.session
             {
                 s.state.frame_count = 0;
@@ -430,9 +431,8 @@ impl Recorder {
     }
 
     fn log(&mut self, msg: impl Into<String>) {
-        let secs = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
-        let (h, m, s) = ((secs / 3600) % 24, (secs / 60) % 60, secs % 60);
-        self.log.insert(0, format!("[{h:02}:{m:02}:{s:02} UTC] {}", msg.into()));
+        let stamp = chrono::Utc::now().format("%H:%M:%S UTC");
+        self.log.insert(0, format!("[{stamp}] {}", msg.into()));
         self.log.truncate(LOG_LINES);
     }
 
@@ -525,9 +525,9 @@ impl Recorder {
             .map_err(|e| crate::i18n::fmt(tl!("Could not write session.json: {error}"), &[("error", &e.to_string())]))
     }
 
-    fn set_recording(&mut self, app: &PhotocraftApp, on: bool) {
+    fn set_recording(&mut self, app: &PhotocraftApp, on: bool) -> Result<(), String> {
         if on == self.recording {
-            return;
+            return Ok(());
         }
         if on {
             // Watch reverts to Export, but a running worker keeps its handle and cleanup target.
@@ -536,11 +536,11 @@ impl Recorder {
                 self.export_notified = false;
             }
             if let Err(e) = self.attach(app) {
-                self.log_error(crate::i18n::fmt(tl!("Cannot start: {error}"), &[("error", &e)]));
-                return;
+                let msg = crate::i18n::fmt(tl!("Cannot start: {error}"), &[("error", &e)]);
+                self.log_error(msg.clone());
+                return Err(msg);
             }
             self.recording = true;
-            // The first frame shows where the session (re)starts.
             self.pending_capture = true;
             self.pending_doc = app.session.active().map(|st| st.doc.id);
             self.log(tl!("Recording started."));
@@ -555,6 +555,7 @@ impl Recorder {
             self.stop_recording();
             self.log(tl!("Recording stopped."));
         }
+        Ok(())
     }
 
     /// Collect a finished frame, then record the latest revision when its quiet period is over.
@@ -833,32 +834,36 @@ impl Recorder {
             }
         }
         if self.dev_open {
+            let t = Tokens::get(ctx);
             let lines = self.log.clone();
-            Window::new("DEV OVERLAY — external").open(&mut self.dev_open).default_width(420.0).show(ctx, |ui| {
-                ui.label(RichText::new("DEV OVERLAY — external").strong());
-                ui.label(RichText::new("Ctrl+Shift+Q · not in the menu").color(egui::Color32::GRAY).size(11.0));
+            let title = tl!("DEV OVERLAY — external");
+            Window::new(title).open(&mut self.dev_open).default_width(420.0).show(ctx, |ui| {
+                ui.label(RichText::new(title).strong());
+                ui.label(RichText::new(tl!("Ctrl+Shift+Q · not in the menu")).color(t.text_dim));
                 ui.separator();
                 egui::ScrollArea::vertical().auto_shrink([false, true]).show(ui, |ui| {
                     for line in &lines {
-                        ui.label(RichText::new(line).size(10.5).monospace());
+                        ui.label(RichText::new(line).color(t.text_dim).monospace());
                     }
                 });
             });
         }
     }
 
-    fn start_export(&mut self, app: &PhotocraftApp) {
+    fn start_export(&mut self, app: &PhotocraftApp) -> Result<(), String> {
         if self.export.as_ref().is_some_and(|e| !lock_status(e).1) {
-            return;
+            return Err(tl!("An export is already running.").to_string());
         }
         let Some(s) = &self.session else {
-            self.log_error(tl!("Start or resume a session first."));
-            return;
+            let msg = tl!("Start or resume a session first.").to_string();
+            self.log_error(msg.clone());
+            return Err(msg);
         };
         let frames = s.state.frame_count;
         if frames < 2 {
-            self.log_error(tl!("Capture at least two frames before exporting."));
-            return;
+            let msg = tl!("Capture at least two frames before exporting.").to_string();
+            self.log_error(msg.clone());
+            return Err(msg);
         }
         let size = app.session.documents().iter().find(|d| d.doc.id == s.doc).map(|d| d.doc.bounds()).map(|b| (b.width().max(1), b.height().max(1)));
         let state = &s.state;
@@ -882,8 +887,9 @@ impl Recorder {
         let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis();
         let export_folder = folder.join("exports").join(stamp.to_string());
         if let Err(e) = std::fs::create_dir_all(&export_folder) {
-            self.log_error(crate::i18n::fmt(tl!("Could not create the export folder: {error}"), &[("error", &e.to_string())]));
-            return;
+            let msg = crate::i18n::fmt(tl!("Could not create the export folder: {error}"), &[("error", &e.to_string())]);
+            self.log_error(msg.clone());
+            return Err(msg);
         }
         let sped_name = opts.sped_name();
         let outputs = match output_mode.as_str() {
@@ -893,6 +899,7 @@ impl Recorder {
         };
         let primary = primary_video(&output_mode, &sped_name);
         let thread_folder = export_folder.clone();
+        let source_folder = folder.clone();
         let status: ExportStatus = Arc::new(Mutex::new((tl!("Rendering the video…").to_string(), false, false, false)));
         let shared = status.clone();
         let spawned = std::thread::Builder::new().name("timelapse-export".into()).spawn(move || {
@@ -915,7 +922,7 @@ impl Recorder {
         });
         match spawned {
             Ok(_) => {
-                self.cleanup = auto_clean.then_some(ExportCleanup { folder: export_folder.clone(), up_to: frames, doc: s.doc });
+                self.cleanup = auto_clean.then_some(ExportCleanup { source: source_folder, up_to: frames, doc: s.doc });
                 self.export_open_video = open_after;
                 self.export_notified = false;
                 self.last_export = Some(export_folder.clone());
@@ -926,8 +933,13 @@ impl Recorder {
                 ));
                 self.export = Some(status);
             }
-            Err(e) => self.log_error(crate::i18n::fmt(tl!("Could not start the export: {error}"), &[("error", &e.to_string())])),
+            Err(e) => {
+                let msg = crate::i18n::fmt(tl!("Could not start the export: {error}"), &[("error", &e.to_string())]);
+                self.log_error(msg.clone());
+                return Err(msg);
+            }
         }
+        Ok(())
     }
 }
 
@@ -1121,7 +1133,7 @@ fn ffmpeg_jobs(opts: ExportOptions, out_folder: &Path, mode: &str) -> Vec<(Strin
         }
         let main = next_input;
         // The main sequence needs its own rate; a leading -framerate would apply to the preview input.
-        args.extend(["-frames:v", &opts.frames.to_string(), "-framerate", &rate, "-i", "frame_%06d.jpg"].iter().map(|s| s.to_string()));
+        args.extend(["-framerate", &rate, "-i", "frame_%06d.jpg"].iter().map(|s| s.to_string()));
         next_input += 1;
         // `tpad` after `concat` silently emits no extra frames, so the hold is a third explicit
         // input of the same finished frame.
@@ -1134,7 +1146,7 @@ fn ffmpeg_jobs(opts: ExportOptions, out_folder: &Path, mode: &str) -> Vec<(Strin
             // and give the stills playback-FPS spacing while the frames use the export rate.
             let still_pts = format!("N/({:.3}*TB)", f64::from(opts.playback_fps));
             let frame_pts = format!("N/({pts_rate:.3}*TB)");
-            let mut graph = format!("[0:v]{fit},setpts={still_pts}[prev];[{main}:v]{fit},setpts={frame_pts}[main];");
+            let mut graph = format!("[0:v]{fit},setpts={still_pts}[prev];[{main}:v]trim=end_frame={},{fit},setpts={frame_pts}[main];", opts.frames);
             let (join, count) = if let Some(tail) = tail {
                 graph.push_str(&format!("[{tail}:v]{fit},setpts={still_pts}[tail];"));
                 ("[prev][main][tail]", 3)
@@ -1144,7 +1156,8 @@ fn ffmpeg_jobs(opts: ExportOptions, out_folder: &Path, mode: &str) -> Vec<(Strin
             let complex = format!("{graph}{join}concat=n={count}:v=1:a=0[v]");
             args.extend(["-filter_complex", &complex, "-map", "[v]"].iter().map(|s| s.to_string()));
         } else {
-            let vf = if hold > 0.0 { format!("{fit},tpad=stop_mode=clone:stop_duration={hold_len}") } else { fit.clone() };
+            let trim = format!("trim=end_frame={},", opts.frames);
+            let vf = if hold > 0.0 { format!("{trim}{fit},tpad=stop_mode=clone:stop_duration={hold_len}") } else { format!("{trim}{fit}") };
             args.extend(["-vf", &vf].iter().map(|s| s.to_string()));
         }
         args.extend(["-c:v", "libx264", "-crf", &opts.crf.to_string(), "-pix_fmt", "yuv420p"].iter().map(|s| s.to_string()));
@@ -1240,7 +1253,9 @@ pub fn menu(app: &mut PhotocraftApp, id: &str, params: &Value) -> Option<Result<
     let mut r = lock(&handle);
     if let Some(on) = params.get("record").and_then(Value::as_bool) {
         r.open = true;
-        r.set_recording(app, on);
+        if let Err(e) = r.set_recording(app, on) {
+            return Some(Err(e));
+        }
     } else if params.get("capture").and_then(Value::as_bool) == Some(true) {
         if let Err(e) = r.attach(app) {
             return Some(Err(e));
@@ -1252,7 +1267,9 @@ pub fn menu(app: &mut PhotocraftApp, id: &str, params: &Value) -> Option<Result<
             return Some(Err(e));
         }
         r.open = true;
-        r.start_export(app);
+        if let Err(e) = r.start_export(app) {
+            return Some(Err(e));
+        }
     } else {
         // The panel is docked now: the shell's Window › Timelapse row uses `window.panel.timelapse`,
         // and `show` here is only for the control channel.
@@ -1308,7 +1325,7 @@ pub fn tick(app: &mut PhotocraftApp, ctx: &egui::Context) {
             r.log(e);
         }
         if r.session.as_ref().is_some_and(|s| s.state.auto_start) {
-            r.set_recording(app, true);
+            let _ = r.set_recording(app, true);
         }
     }
     r.finish_export(app);
@@ -1342,7 +1359,12 @@ fn effective_target(state: &SessionFile, frames: u32) -> f32 {
 /// Length of the clip the current settings will produce: the full clip plays every frame at
 /// playback FPS, while a sped-only export uses the chosen target length.
 fn clip_seconds(state: &SessionFile, frames: u32) -> f64 {
-    f64::from(effective_target(state, frames))
+    let playback = state.playback_fps.max(1) as f64;
+    let target = f64::from(effective_target(state, frames));
+    // A sped export can only go as fast as one frame per playback tick; beyond that the clip is
+    // naturally shorter than the requested target.
+    let rate = if state.output_mode == "full" { playback } else { playback.max(f64::from(frames) / target.max(0.1)) };
+    f64::from(frames) / rate + f64::from(state.preview_seconds.max(0.0)) + f64::from(state.hold_seconds.max(0.0))
 }
 
 /// Draws the dockable panel body. Recording runs in [`tick`], so closing the panel never stops it.
@@ -1439,7 +1461,7 @@ pub fn panel(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
                 if done {
                     Icon::new(IconSpec::svg(IconId::new(if ok { "check" } else { "warning" }))).tone(if ok { Tone::Good } else { Tone::Bad }).show(ui);
                 }
-                ui.label(RichText::new(msg).color(if done && ok { t.text } else { t.text_dim }).size(11.0));
+                ui.label(RichText::new(msg).color(if done && ok { t.text } else { t.text_dim }));
             });
         }
     });
@@ -1449,11 +1471,13 @@ pub fn panel(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     }
     if toggle {
         let on = !r.recording;
-        r.set_recording(app, on);
+        if let Err(e) = r.set_recording(app, on) {
+            r.log_error(e);
+        }
     }
     take_pending(&mut r, app, ui.ctx());
-    if export {
-        r.start_export(app);
+    if export && let Err(e) = r.start_export(app) {
+        r.log_error(e);
     }
     if watch && let Some(video) = &r.last_export_video {
         let video = video.to_string_lossy().into_owned();
@@ -1765,7 +1789,7 @@ mod tests {
     fn starting_again_clears_the_watch_slot() {
         let mut r = Recorder { export: Some(Arc::new(Mutex::new(("done".into(), true, true, true)))), export_notified: true, ..Default::default() };
         let app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
-        r.set_recording(&app, true);
+        let _ = r.set_recording(&app, true);
         assert!(r.export.is_none(), "Watch must flip back to Export on Start");
         assert!(!r.export_notified);
     }
@@ -1775,11 +1799,12 @@ mod tests {
         let mut state = SessionFile::fresh();
         state.frame_count = 214;
         state.playback_fps = 24;
-        assert!((clip_seconds(&state, 214) - 214.0 / 24.0).abs() < 0.001);
+        assert!((clip_seconds(&state, 214) - (214.0 / 24.0 + 3.0)).abs() < 0.001);
         state.output_mode = "sped".into();
         state.length_mode = "custom".into();
         state.target_seconds = 30.0;
-        assert_eq!(clip_seconds(&state, 214), 30.0);
+        // A target longer than the natural clip must not stretch it; preview and hold are included.
+        assert!((clip_seconds(&state, 214) - (214.0 / 24.0 + 3.0)).abs() < 0.001);
     }
 
     #[test]
@@ -1807,7 +1832,7 @@ mod tests {
     #[test]
     fn a_failed_export_never_inherits_clean_pending() {
         let mut r = Recorder {
-            cleanup: Some(ExportCleanup { folder: PathBuf::from("unused"), up_to: 1, doc: DocId::fresh() }),
+            cleanup: Some(ExportCleanup { source: PathBuf::from("unused"), up_to: 1, doc: DocId::fresh() }),
             export: Some(Arc::new(Mutex::new(("failed".into(), true, false, false)))),
             ..Default::default()
         };
@@ -1823,7 +1848,7 @@ mod tests {
         attached.folder = dir.path().to_path_buf();
         attached.state.frame_count = 4;
         let mut r = Recorder {
-            cleanup: Some(ExportCleanup { folder: dir.path().to_path_buf(), up_to: 4, doc: attached.doc }),
+            cleanup: Some(ExportCleanup { source: dir.path().to_path_buf(), up_to: 4, doc: attached.doc }),
             export: Some(Arc::new(Mutex::new(("done".into(), true, true, true)))),
             session: Some(attached),
             ..Default::default()
