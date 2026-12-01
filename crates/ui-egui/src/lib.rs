@@ -33,6 +33,7 @@ pub mod dialogs;
 pub mod dock;
 pub(crate) mod edit_session;
 pub mod file_dialog;
+mod file_info_ui;
 pub mod file_open;
 pub mod frame_stages;
 pub mod gpu_memo;
@@ -83,6 +84,9 @@ pub use craft::window::{
 pub use file_dialog::{FileDialogAnswer, FileDialogFn, FileDialogReply, FileDialogRequest};
 pub use file_open::OsEvent;
 pub use state::{Tool, UiState};
+
+#[cfg(test)]
+mod paint_test_support;
 
 mod app;
 mod input;
@@ -753,6 +757,8 @@ mod dodge_bar_angle_pressure_tests;
 #[cfg(test)]
 mod eyedropper_context_menu_tests;
 #[cfg(test)]
+mod global_light_refusal_translation_tests;
+#[cfg(test)]
 mod menu_automate_groups_tests;
 #[cfg(test)]
 mod paint_bucket_options_fields_tests;
@@ -870,7 +876,11 @@ mod pen_variants_tests;
 #[cfg(test)]
 mod color_replacement_digit_keys_tests;
 #[cfg(test)]
+mod color_replacement_size_pressure_default_tests;
+#[cfg(test)]
 mod color_replacement_tests;
+#[cfg(test)]
+mod eyedropper_shift_sampler_tests;
 #[cfg(test)]
 mod home_recent_gate_tests;
 #[cfg(test)]
@@ -880,7 +890,11 @@ mod live_retouch_tests;
 #[cfg(test)]
 mod lock_layers_shortcut_tests;
 #[cfg(test)]
+mod pencil_field_range_alerts_tests;
+#[cfg(test)]
 mod pencil_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod quick_mask_exit_target_tests;
 #[cfg(test)]
 mod smart_objects_menu_tests;
 #[cfg(test)]
@@ -907,6 +921,8 @@ mod transform_drag_start_tests;
 
 #[cfg(test)]
 mod artboard_from_group_label_tests;
+#[cfg(test)]
+mod free_transform_smart_object_unchanged_commit_tests;
 #[cfg(test)]
 mod layer_props_ui_tests;
 #[cfg(test)]
@@ -959,6 +975,8 @@ mod move_history_names_tests;
 #[cfg(test)]
 mod move_shift_diagonal_tests;
 
+#[cfg(test)]
+mod layer_reveal_automation_tests;
 #[cfg(test)]
 mod layers_footer_tests;
 #[cfg(test)]
@@ -1022,7 +1040,16 @@ mod hidden_layer_tests;
 mod warp_text_dialog_tests;
 
 #[cfg(test)]
+mod options_bar_brush_size_tests;
+
+#[cfg(test)]
+mod options_bar_lead_centred_tests;
+
+#[cfg(test)]
 mod options_bar_mode_wheel_tests;
+
+#[cfg(test)]
+mod gradient_behind_mode_bar_tests;
 
 #[cfg(test)]
 mod options_bar_percent_arrow_repeat_tests;
@@ -1100,6 +1127,8 @@ mod saved_path_edit_tests;
 mod pen_path_ownership_tests;
 
 #[cfg(test)]
+mod artboard_from_layers_tool_tests;
+#[cfg(test)]
 mod artboard_options_bar_tests;
 #[cfg(test)]
 mod artboards_include_name_dialog_tests;
@@ -1111,8 +1140,12 @@ mod preferences_submenu_tests;
 #[cfg(test)]
 mod selection_move_step_tests;
 #[cfg(test)]
+mod vertical_type_icon_tests;
+#[cfg(test)]
 mod view_guides_submenu_tests;
 
+#[cfg(test)]
+mod home_screen_way_back_tests;
 #[cfg(test)]
 mod lasso_click_tests;
 #[cfg(test)]
@@ -1129,4 +1162,13 @@ mod red_eye_context_menu_tests;
 mod clone_stamp_indexed_bar_tests;
 
 #[cfg(test)]
+mod edit_presets_submenu_tests;
+
+#[cfg(test)]
 mod place_visible_centre_tests;
+
+#[cfg(test)]
+mod file_info_categories_tests;
+
+#[cfg(test)]
+mod quick_mask_exit_alert_tests;

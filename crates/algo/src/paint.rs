@@ -170,7 +170,8 @@ fn behind(d: [f32; 4], src: [f32; 4], k: f32) -> [f32; 4] {
     [mix(0), mix(1), mix(2), alpha]
 }
 
-/// Gradient tool over `area` (the selection bounds or canvas).
+/// Gradient tool over `area` (the selection bounds or canvas), composited by `mode` (a blend
+/// mode, or Behind, #12011).
 #[allow(clippy::too_many_arguments)]
 pub fn paint_gradient(
     s: &mut Surface,
@@ -181,15 +182,22 @@ pub fn paint_gradient(
     stops: &[(f32, [f32; 4])],
     reverse: bool,
     opacity: f32,
-    blend_mode: BlendMode,
+    mode: FillMode,
     dither: bool,
     selection: Option<&Surface>,
     lock_transparency: bool,
 ) {
+    // 16-bit RGB and Grayscale get no dither noise: the reference's dither on and off give the
+    // same smooth ramp there (#17544). Other 16-bit models (CMYK, Lab) weren't measured and keep
+    // the noise, as do 8 and 32 bit.
+    let fmt = s.format();
+    let smooth_16 =
+        fmt.sample == photocraft_color::SampleType::U16 && matches!(fmt.mode, photocraft_color::ColorMode::Rgb | photocraft_color::ColorMode::Grayscale);
+    let dither = dither && !smooth_16;
     composite_area(
         s,
         area,
-        FillMode::Blend(blend_mode),
+        mode,
         |x, y| opacity * selection.map_or(1.0, |m| m.sample_channel(x, y, 0)),
         |x, y| {
             // Sampled one pixel up and left of the pixel centre, where the reference application samples (#12018).
@@ -363,6 +371,10 @@ fn rim_ring(region: &crate::selection::Region) -> Vec<bool> {
 }
 
 #[cfg(test)]
+#[path = "gradient_dither_16bit_tests.rs"]
+mod gradient_dither_16bit_tests;
+
+#[cfg(test)]
 #[path = "paint_gradient_sample_tests.rs"]
 mod paint_gradient_sample_tests;
 
@@ -397,7 +409,7 @@ mod tests {
             &[(0.0, [0.0, 0.0, 0.0, 1.0]), (1.0, [1.0, 1.0, 1.0, 1.0])],
             false,
             1.0,
-            BlendMode::Normal,
+            FillMode::Blend(BlendMode::Normal),
             false,
             Some(&sel),
             false,
@@ -416,7 +428,20 @@ mod tests {
                 let a = Rect::new(0, 0, 4, 1);
                 s.fill_rect(a, &[1.0, 1.0, 1.0, 0.5]);
                 let black = [0.0, 0.0, 0.0, 1.0];
-                paint_gradient(&mut s, a, (0.0, 0.0), (4.0, 0.0), GradientShape::Linear, &[(0.0, black), (1.0, black)], false, 0.5, mode, false, None, true);
+                paint_gradient(
+                    &mut s,
+                    a,
+                    (0.0, 0.0),
+                    (4.0, 0.0),
+                    GradientShape::Linear,
+                    &[(0.0, black), (1.0, black)],
+                    false,
+                    0.5,
+                    FillMode::Blend(mode),
+                    false,
+                    None,
+                    true,
+                );
                 let p = s.rgba(2, 0);
                 assert!((p[0] - 0.5).abs() < 0.01 && (p[3] - 0.5).abs() < 0.01, "{fmt:?} {mode:?} {p:?}");
             }

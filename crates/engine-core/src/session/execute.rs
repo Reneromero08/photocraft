@@ -15,6 +15,8 @@ impl Session {
         let before = self.active_layer_stamp();
         let result = self.dispatch(id, params, false);
         self.note_layer_change(before);
+        // Undo, a document switch or a close can enter or leave Quick Mask too.
+        self.sync_tools_quick_mask();
         match result? {
             jobs::Started::Done(v) => Ok(v),
             // Not reached: inline dispatch never starts a job. Waiting is still correct.
@@ -166,6 +168,11 @@ impl Session {
         }
         if let Some(why) = bitmap_mode_refusal(self, spec.id, params) {
             return Err(why.into());
+        }
+        // A named layer is converted whatever else is selected; the menu (no params) is greyed
+        // with several layers selected (#17306).
+        if spec.id == crate::background_cmds::CMD && params.get("layer").is_some_and(|l| !l.is_null()) {
+            return crate::background_cmds::can_convert_active(self);
         }
         channel_cmds::mask_target_enabled(self, spec.id, params).unwrap_or_else(|| (spec.enabled)(self))
     }
