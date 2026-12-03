@@ -161,6 +161,8 @@ pub(crate) static PANELS: &[PanelEntry] = &[
         run: super::history_menu_ui::run_fired,
         ..panel("history", || tl!("History").to_string(), "clock", LEAST, super::history::history)
     },
+    #[cfg(not(target_arch = "wasm32"))]
+    panel("timelapse", || tl!("Timelapse").to_string(), "play", LEAST, crate::timelapse::panel),
     PanelEntry {
         rows: super::actions::menu::panel_rows,
         states: super::actions::menu::source_states,
@@ -349,7 +351,16 @@ pub(crate) const LEGACY_GROUPS: &[(&str, &[&str])] = &[
     ("properties", &["properties", "adjustments"]),
     ("character", &["character", "paragraph"]),
     ("navigator", &["navigator", "histogram", "info"]),
-    ("history", &["history", "actions", "layerComps"]),
+    (
+        "history",
+        &[
+            "history",
+            "actions",
+            "layerComps",
+            #[cfg(not(target_arch = "wasm32"))]
+            "timelapse",
+        ],
+    ),
     ("layers", &["layers", "channels", "paths"]),
     ("brushes", &["brushes"]),
 ];
