@@ -243,6 +243,8 @@ struct Recorder {
     tag_edit: String,
     /// Which document a pre-session draft belongs to, so an opt-in cannot migrate.
     draft_owner: Option<(DocId, Option<String>)>,
+    /// Documents whose auto-start already fired while they stayed open across tab switches.
+    auto_started: std::collections::HashSet<DocId>,
     /// Bumped whenever something the docked panel shows changes, so `MemoView` replays its body.
     ui_rev: u64,
     ui_sig: String,
@@ -256,6 +258,10 @@ struct Recorder {
     retry_revision: Option<u64>,
     retry_at: Option<Instant>,
     retry_attempts: u8,
+    /// The failed frame's document, retried as it looked then rather than as the live document.
+    retry_doc: Option<Arc<Document>>,
+    /// The document of the frame in flight, kept for a retry if its write fails.
+    capture_doc: Option<Arc<Document>>,
 }
 
 impl Default for Recorder {
@@ -282,6 +288,7 @@ impl Default for Recorder {
             export_open_video: false,
             interval_edit: 0.0,
             draft_owner: None,
+            auto_started: std::collections::HashSet::new(),
             ui_rev: 0,
             ui_sig: String::new(),
             pending_capture: false,
@@ -290,6 +297,8 @@ impl Default for Recorder {
             retry_revision: None,
             retry_at: None,
             retry_attempts: 0,
+            retry_doc: None,
+            capture_doc: None,
         }
     }
 }
@@ -387,6 +396,29 @@ impl Recorder {
         self.recording = false;
     }
 
+    fn clear_retry(&mut self) {
+        self.retry_revision = None;
+        self.retry_at = None;
+        self.retry_attempts = 0;
+        self.retry_doc = None;
+    }
+
+    fn reset_draft(&mut self) {
+        self.interval_edit = 0.0;
+        self.tag_edit = default_tag();
+        self.auto_start_setting = false;
+        self.wb = WorkbenchSettings::default();
+        self.draft_owner = None;
+    }
+
+    /// Clear a draft that belonged to another document, keeping only edits already made for `doc`.
+    fn reset_draft_unless(&mut self, doc: DocId, path: Option<&str>) {
+        let keep = self.draft_owner.as_ref().is_some_and(|(owner, owner_path)| *owner == doc && owner_path.as_deref() == path);
+        if !keep {
+            self.reset_draft();
+        }
+    }
+
     /// Apply the export result once: announce it, optionally open the video, and reset the session
     /// only when both the video and its optional cleanup succeeded.
     fn finish_export(&mut self, app: &mut PhotocraftApp) {
@@ -474,8 +506,8 @@ impl Recorder {
         }
         if previous_doc.is_some_and(|doc| doc != st.doc.id) {
             self.stop_recording();
-            self.auto_start_setting = false;
-            self.wb.auto_clean = false;
+            self.clear_retry();
+            self.reset_draft_unless(st.doc.id, st.path.as_deref());
         }
         let path = st.path.as_deref().ok_or_else(|| tl!("Save the document first: frames are stored next to its file.").to_string())?;
         if !Path::new(path).is_absolute() {
@@ -484,12 +516,10 @@ impl Recorder {
         let (_, name) = session_folder(Path::new(path)).ok_or_else(|| tl!("Could not work out a folder next to the document.").to_string())?;
         // Prefer an existing folder this document owns, then an unused one; never reuse a folder
         // whose session.json names another document (piece.psd vs piece.png).
-        let candidates = session_candidates(Path::new(path));
-        let mut folder = candidates
-            .iter()
-            .find(|candidate| folder_owned_by(candidate, path))
-            .or_else(|| candidates.iter().find(|candidate| !folder_owned_by_other(candidate, path)))
-            .cloned();
+        let mut folder = owned_session_folder(Path::new(path));
+        if folder.is_none() {
+            folder = session_candidates(Path::new(path)).into_iter().find(|candidate| !folder_owned_by_other(candidate, path));
+        }
         if folder.is_none() {
             folder = (100..1000).map(|n| suffixed_folder(Path::new(path), n)).find(|candidate| !folder_owned_by_other(candidate, path));
         }
@@ -583,10 +613,11 @@ impl Recorder {
             return Ok(());
         }
         if on {
-            // A completed export must be finalized before Start discards its handle.
+            // Observe completion once: the same observation decides finalization and clearing.
+            let export_done = self.export.as_ref().is_none_or(|e| lock_status(e).1);
             self.finish_export(app);
             // Watch reverts to Export, but a running worker keeps its handle and cleanup target.
-            if !self.export.as_ref().is_some_and(|e| !lock_status(e).1) {
+            if export_done {
                 self.export = None;
                 self.export_notified = false;
                 self.export_failed_notified = false;
@@ -596,12 +627,13 @@ impl Recorder {
                 return Err(msg);
             }
             self.recording = true;
+            if let Some(st) = app.session.active() {
+                self.auto_started.insert(st.doc.id);
+            }
             self.pending_capture = true;
             self.pending_doc = app.session.active().map(|st| st.doc.id);
             self.pending_stop = None;
-            self.retry_revision = None;
-            self.retry_at = None;
-            self.retry_attempts = 0;
+            self.clear_retry();
             log::info!("{}", tl!("Recording started."));
         } else {
             // Flush a revision still waiting in the debounce so Stop ends on the final artwork.
@@ -629,6 +661,7 @@ impl Recorder {
                     let n = *n;
                     let revision = *revision;
                     self.capture = None;
+                    let captured_doc = self.capture_doc.take();
                     match result {
                         Ok(FrameDone::Written(size, frame)) => {
                             if let Some(s) = &mut self.session {
@@ -637,9 +670,7 @@ impl Recorder {
                             }
                             self.last_frame = Some(frame);
                             self.last_revision = self.last_revision.max(revision);
-                            self.retry_revision = None;
-                            self.retry_at = None;
-                            self.retry_attempts = 0;
+                            self.clear_retry();
                             if let Err(e) = self.save() {
                                 crate::notices::error(app, e);
                             }
@@ -647,19 +678,16 @@ impl Recorder {
                         }
                         Ok(FrameDone::Unchanged) => {
                             self.last_revision = self.last_revision.max(revision);
-                            self.retry_revision = None;
-                            self.retry_at = None;
-                            self.retry_attempts = 0;
+                            self.clear_retry();
                         }
                         Err(e) => {
                             crate::notices::error(app, crate::i18n::fmt(tl!("Frame {n} failed: {error}"), &[("n", &n.to_string()), ("error", &e)]));
                             // Keep the revision eligible, but retry only after a pause and only a
                             // few times, so a full disk doesn't spin at UI frame rate.
                             self.retry_attempts = self.retry_attempts.saturating_add(1);
+                            self.retry_doc = captured_doc;
                             if self.retry_attempts >= 3 {
-                                self.retry_revision = None;
-                                self.retry_at = None;
-                                self.retry_attempts = 0;
+                                self.clear_retry();
                             } else {
                                 self.retry_revision = Some(revision);
                                 self.retry_at = Some(Instant::now() + Duration::from_secs(5));
@@ -669,8 +697,14 @@ impl Recorder {
                 }
             }
         }
-        let Some(session) = &self.session else { return };
-        let Some(st) = app.session.documents().iter().find(|d| d.doc.id == session.doc) else {
+        let Some((session_doc, session_folder, session_path, frame_count, interval_seconds, reference_tag)) = self
+            .session
+            .as_ref()
+            .map(|s| (s.doc, s.folder.clone(), s.path.clone(), s.state.frame_count, s.state.interval_seconds, s.state.reference_tag.clone()))
+        else {
+            return;
+        };
+        let Some(st) = app.session.documents().iter().find(|d| d.doc.id == session_doc) else {
             if self.recording {
                 self.stop_recording();
                 log::info!("{}", tl!("The recorded document was closed; recording stopped."));
@@ -680,14 +714,19 @@ impl Recorder {
             return;
         };
         let stop = if force { self.pending_stop.take() } else { None };
-        let (revision, doc) = stop.unwrap_or_else(|| (st.revision, st.doc.clone()));
+        let retry = (!force).then(|| self.retry_revision.zip(self.retry_doc.clone())).flatten();
+        let (revision, doc) = retry.unwrap_or_else(|| stop.unwrap_or_else(|| (st.revision, st.doc.clone())));
         if !self.recording && !force && !(self.retry_revision == Some(revision) && self.retry_attempts < 3) {
-            self.retry_revision = None;
-            self.retry_at = None;
-            self.retry_attempts = 0;
+            self.clear_retry();
             return;
         }
-        let debounce = Duration::from_secs(u64::from(session.state.interval_seconds));
+        // Save As keeps the DocId but moves the folder; never dispatch the next frame to the old path.
+        if session_path.as_str() != st.path.as_deref().unwrap_or_default() {
+            self.stop_recording();
+            self.clear_retry();
+            return;
+        }
+        let debounce = Duration::from_secs(u64::from(interval_seconds));
         if !force {
             if self.retry_revision == Some(revision) && self.retry_attempts < 3 {
                 if let Some(at) = self.retry_at
@@ -698,9 +737,7 @@ impl Recorder {
                 }
             } else {
                 if self.retry_revision.is_some_and(|failed| failed != revision) {
-                    self.retry_revision = None;
-                    self.retry_at = None;
-                    self.retry_attempts = 0;
+                    self.clear_retry();
                 }
                 if revision != self.last_observed {
                     self.last_observed = revision;
@@ -718,12 +755,12 @@ impl Recorder {
                 }
             }
         }
-        let n = session.state.frame_count + 1;
-        let path = session.folder.join(frame_name(n));
-        let tag = session.state.reference_tag.clone();
+        let n = frame_count + 1;
+        let path = session_folder.join(frame_name(n));
+        let tag = reference_tag;
         // Frames must keep one size: a canvas resize would corrupt the stateful Full filtergraph.
         let (frame_w, frame_h) = stored_frame_size(&doc);
-        let empty = session.state.frame_count == 0;
+        let empty = frame_count == 0;
         let known = self.session.as_ref().map(|s| (s.state.frame_width, s.state.frame_height)).unwrap_or((0, 0));
         if !empty && known != (0, 0) && known != (frame_w, frame_h) {
             crate::notices::error(app, tl!("The document size changed; start a new timelapse session to record it.").to_string());
@@ -745,9 +782,10 @@ impl Recorder {
         let shared = slot.clone();
         let repaint = ctx.clone();
         let lang = crate::i18n::current();
+        let frame_doc = doc.clone();
         let spawned = std::thread::Builder::new().name("timelapse-frame".into()).spawn(move || {
             let result = crate::i18n::with_language(lang, || {
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| capture_frame(&doc, previous.as_deref(), &tag, &path)))
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| capture_frame(&frame_doc, previous.as_deref(), &tag, &path)))
                     .unwrap_or_else(|_| Err(tl!("frame worker panicked").to_string()))
             });
             *shared.lock().unwrap_or_else(PoisonError::into_inner) = Some(result);
@@ -756,6 +794,7 @@ impl Recorder {
         match spawned {
             Ok(_) => {
                 self.capture = Some((n, revision, slot));
+                self.capture_doc = Some(doc);
                 self.last_capture = None;
             }
             Err(e) => crate::notices::error(app, crate::i18n::fmt(tl!("Could not start the frame worker: {error}"), &[("error", &e.to_string())])),
@@ -1089,6 +1128,27 @@ fn session_candidates(path: &Path) -> Vec<PathBuf> {
     candidates
 }
 
+/// The existing session folder this document owns, including numbered fallbacks past the
+/// allocatable range. Legacy folders with no owner are accepted only when no one else owns them.
+fn owned_session_folder(path: &Path) -> Option<PathBuf> {
+    let owner = path.to_string_lossy();
+    let candidates = session_candidates(path);
+    if let Some(folder) = candidates.iter().find(|candidate| folder_owned_by(candidate, &owner)) {
+        return Some(folder.clone());
+    }
+    if let Some(folder) = candidates.iter().find(|candidate| candidate.join("session.json").is_file() && !folder_owned_by_other(candidate, &owner)) {
+        return Some(folder.clone());
+    }
+    let stem = path.file_stem()?.to_string_lossy();
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("doc");
+    let prefix = format!("{stem}_{ext}_");
+    std::fs::read_dir(path.parent()?).ok()?.filter_map(|entry| entry.ok()).find_map(|entry| {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        (name.starts_with(&prefix) && name.ends_with("_timelapse") && folder_owned_by(&entry.path(), &owner)).then(|| entry.path())
+    })
+}
+
 /// A folder for documents whose stem collides with a different extension's session.
 fn alternate_folder(path: &Path) -> PathBuf {
     let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "untitled".into());
@@ -1385,20 +1445,22 @@ fn write_session(file: &Path, text: &str) -> Result<(), String> {
 /// Deletes captured frames only. `session.json` stays: it carries the document's settings and is
 /// rewritten by the caller with the frame count that matches the frames left on disk.
 fn clean_frames(folder: &Path, up_to: Option<u32>) -> Result<(), String> {
-    // Stage every target before deleting any: a failure part-way leaves the sequence intact
-    // instead of a gap the recorder would keep appending to.
-    let mut staged = Vec::new();
-    let mut leftovers = Vec::new();
+    // Finish enumerating before staging anything: a directory error must not leave a half-staged
+    // sequence behind. Stage every target before deleting any, so a rename failure can roll back.
+    let mut targets = Vec::new();
     for entry in std::fs::read_dir(folder).map_err(|e| e.to_string())? {
         let entry = entry.map_err(|e| e.to_string())?;
         let name = entry.file_name();
         let name = name.to_string_lossy();
         let Some((n, already_staged)) = frame_number(&name) else { continue };
         let remove = already_staged || up_to.is_none_or(|max| n <= max);
-        if !remove {
-            continue;
+        if remove {
+            targets.push((entry.path(), already_staged));
         }
-        let path = entry.path();
+    }
+    let mut staged = Vec::new();
+    let mut leftovers = Vec::new();
+    for (path, already_staged) in targets {
         if already_staged {
             leftovers.push(path);
             continue;
@@ -1406,10 +1468,13 @@ fn clean_frames(folder: &Path, up_to: Option<u32>) -> Result<(), String> {
         let staged_path = path.with_extension(format!("{}.deleting", path.extension().and_then(|e| e.to_str()).unwrap_or("jpg")));
         let _ = std::fs::remove_file(&staged_path);
         if let Err(e) = std::fs::rename(&path, &staged_path) {
+            let mut rollback_failed = false;
             for (from, to) in staged.iter().rev() {
-                let _ = std::fs::rename(to, from);
+                if std::fs::rename(to, from).is_err() {
+                    rollback_failed = true;
+                }
             }
-            return Err(e.to_string());
+            return Err(if rollback_failed { format!("{e}; rolling back the staged frames also failed") } else { e.to_string() });
         }
         staged.push((path, staged_path));
     }
@@ -1566,13 +1631,13 @@ pub fn tick(app: &mut PhotocraftApp, ctx: &egui::Context) {
     let active = app.session.active();
     let active_id = active.as_ref().map(|st| st.doc.id);
     let active_path = active.as_ref().and_then(|st| st.path.clone());
+    // Auto-start is remembered for as long as the document stays open, not just its tab.
+    r.auto_started.retain(|id| app.session.documents().iter().any(|d| d.doc.id == *id));
     // A draft typed for an unattached document must not follow the user to another one.
     if r.session.is_none()
         && r.draft_owner.as_ref().is_some_and(|(doc, path)| Some(*doc) != active_id || path.as_deref().is_some_and(|p| Some(p) != active_path.as_deref()))
     {
-        r.auto_start_setting = false;
-        r.wb.auto_clean = false;
-        r.draft_owner = None;
+        r.reset_draft();
     }
     // A frame worker may still be writing to the old document's folder; defer the switch.
     let stale = r.session.as_ref().is_some_and(|s| Some(s.doc) != active_id || s.path.as_str() != active_path.as_deref().unwrap_or_default());
@@ -1585,12 +1650,13 @@ pub fn tick(app: &mut PhotocraftApp, ctx: &egui::Context) {
         r.pending_capture = false;
         r.pending_doc = None;
         r.pending_stop = None;
-        r.retry_revision = None;
-        r.retry_at = None;
-        r.retry_attempts = 0;
-        // Opt-ins belong to the document they were enabled for.
-        r.auto_start_setting = false;
-        r.wb.auto_clean = false;
+        r.clear_retry();
+        // Every draft setting belongs to the document it was enabled for.
+        if let Some(id) = active_id {
+            r.reset_draft_unless(id, active_path.as_deref());
+        } else {
+            r.reset_draft();
+        }
         r.export = None;
         r.export_notified = false;
         r.export_failed_notified = false;
@@ -1603,15 +1669,19 @@ pub fn tick(app: &mut PhotocraftApp, ctx: &egui::Context) {
         r.auto_start_checked = Some(auto_key);
         // Reopening a saved document must load its session even when auto-start is off: otherwise
         // the panel shows "no session" and Clean frames stays disabled until Start is pressed.
-        let saved = active.as_ref().and_then(|st| st.path.as_deref()).is_some_and(|path| {
-            Path::new(path).is_absolute()
-                && session_candidates(Path::new(path)).iter().any(|folder| folder.join("session.json").is_file() && !folder_owned_by_other(folder, path))
-        });
+        let saved = active
+            .as_ref()
+            .and_then(|st| st.path.as_deref())
+            .is_some_and(|path| Path::new(path).is_absolute() && owned_session_folder(Path::new(path)).is_some());
         if saved && let Err(e) = r.attach(app) {
             log::info!("{}", e);
         }
         let auto_start = r.session.as_ref().is_some_and(|s| s.state.auto_start);
-        if auto_start && let Err(e) = r.set_recording(app, true) {
+        if auto_start
+            && let Some(id) = active_id
+            && !r.auto_started.contains(&id)
+            && let Err(e) = r.set_recording(app, true)
+        {
             crate::notices::error(app, e);
         }
     }
