@@ -99,8 +99,7 @@ impl AuthorizedWorkspace {
         }
         // Retain main's bounded, growth-checked reads while keeping save provenance.
         let bytes = read_to_observed_length(&mut file, metadata.len())?;
-        let save_path =
-            self.write.as_ref().filter(|write| Arc::ptr_eq(&root.dir, &write.dir)).map(|write| write.configured_path.join(path).to_string_lossy().into_owned());
+        let save_path = self.write.as_ref().filter(|write| Arc::ptr_eq(&root.dir, &write.dir)).map(|_| path.to_owned());
         Ok((bytes, save_path))
     }
 
