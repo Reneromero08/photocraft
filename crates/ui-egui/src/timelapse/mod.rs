@@ -50,7 +50,7 @@ mod ui;
 use encode::{EncodedFrame, QueuedFrame};
 use export::{ExportOptions, clip_seconds, effective_target, ffmpeg_jobs, primary_video, run_ffmpeg, video_size};
 use session::{
-    Attached, SessionFile, alternate_folder, clean_frames, default_hold_seconds, default_length_mode, default_output_mode, default_playback_fps,
+    Attached, SessionFile, alternate_folder, clean_frames, clear_spool, default_hold_seconds, default_length_mode, default_output_mode, default_playback_fps,
     default_preview_seconds, default_quality, default_resolution, default_tag, default_target_seconds, folder_owned_by, folder_owned_by_other, frame_name,
     frames_bytes, frames_contiguous, highest_frame, jpeg_dimensions, recover_staged_frames, session_folder, suffixed_folder, write_session,
 };
@@ -326,7 +326,7 @@ impl Recorder {
         }
         let folder = self.session.as_ref().map(|s| s.folder.clone()).ok_or_else(|| tl!("No session to clean.").to_string())?;
         let failed = clean_frames(&folder, None)?;
-        let _ = std::fs::remove_dir_all(folder.join("spool"));
+        clear_spool(&folder);
         self.clear_pending();
         if let Some(s) = &mut self.session {
             s.state.frame_count = 0;
@@ -363,19 +363,28 @@ impl Recorder {
         }
         let (_, name) = session_folder(Path::new(path)).ok_or_else(|| tl!("Could not work out a folder next to the document.").to_string())?;
         // Prefer an existing folder this document owns, then an unused one; never reuse a folder
-        // whose session.json names another document (piece.psd vs piece.png).
+        // whose session.json names another document (piece.psd vs piece.png), and never claim a
+        // populated folder with no owner: those frames belong to someone else.
         let mut folder = owned_session_folder(Path::new(path))?;
-        if folder.is_none() {
-            folder = session_candidates(Path::new(path)).into_iter().find(|candidate| !folder_owned_by_other(candidate, path));
+        if let Some(owned) = &folder
+            && !folder_owned_by(owned, path)
+            && folder_has_frames(owned)
+        {
+            folder = None;
         }
         if folder.is_none() {
-            folder = (100..1000).map(|n| suffixed_folder(Path::new(path), n)).find(|candidate| !folder_owned_by_other(candidate, path));
+            folder = session_candidates(Path::new(path)).into_iter().find(|candidate| !folder_owned_by_other(candidate, path) && !folder_has_frames(candidate));
+        }
+        if folder.is_none() {
+            folder = (100..1000)
+                .map(|n| suffixed_folder(Path::new(path), n))
+                .find(|candidate| !folder_owned_by_other(candidate, path) && !folder_has_frames(candidate));
         }
         let folder = folder.ok_or_else(|| tl!("Could not find an unused session folder next to the document.").to_string())?;
         std::fs::create_dir_all(&folder).map_err(|e| {
             crate::i18n::fmt(tl!("Could not create {folder}: {error}"), &[("folder", &folder.display().to_string()), ("error", &e.to_string())])
         })?;
-        let _ = std::fs::remove_dir_all(folder.join("spool"));
+        clear_spool(&folder);
         let file = folder.join("session.json");
         let (mut state, fresh) = match std::fs::read_to_string(&file) {
             Ok(text) => (
@@ -437,7 +446,7 @@ impl Recorder {
         self.auto_start_setting = state.auto_start;
         self.seed_workbench(&state);
         let bytes = frames_bytes(&folder);
-        self.session = Some(Attached { doc: st.doc.id, path: path.to_string(), name, folder, state, bytes });
+        self.session = Some(Attached { doc: st.doc.id, path: path.to_string(), name, folder, state, bytes, fresh });
         self.last_revision = st.revision;
         self.last_observed = st.revision;
         self.last_seen = st.revision;
@@ -679,11 +688,8 @@ impl Recorder {
         let output_mode = state.output_mode.clone();
         // Each export gets its own folder so re-exporting never overwrites the previous videos.
         let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis();
-        let export_folder = folder.join("exports").join(stamp.to_string());
-        if let Err(e) = std::fs::create_dir_all(&export_folder) {
-            let msg = crate::i18n::fmt(tl!("Could not create the export folder: {error}"), &[("error", &e.to_string())]);
-            return Err(msg);
-        }
+        let export_folder = reserve_export_folder(&folder.join("exports"), stamp)
+            .map_err(|e| crate::i18n::fmt(tl!("Could not create the export folder: {error}"), &[("error", &e)]))?;
         let sped_name = opts.sped_name();
         let outputs = match output_mode.as_str() {
             "sped" => sped_name.clone(),
@@ -749,8 +755,23 @@ fn session_candidates(path: &Path) -> Vec<PathBuf> {
     candidates
 }
 
+/// Whether `folder` contains frame files. A missing folder is empty; an unreadable one counts as
+/// populated, so a new recording cannot claim a folder it cannot inspect.
+fn folder_has_frames(folder: &Path) -> bool {
+    match std::fs::read_dir(folder) {
+        Ok(entries) => entries.filter_map(Result::ok).any(|entry| {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            name.starts_with("frame_") && name.ends_with(".jpg")
+        }),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(_) => true,
+    }
+}
+
 /// The existing session folder this document owns, including numbered fallbacks past the
-/// allocatable range. Legacy folders with no owner are accepted only when no one else owns them.
+/// allocatable range. Ownerless folders are never resumed: a populated one may belong to another
+/// document, and an empty one is allocated only when the user starts recording.
 fn owned_session_folder(path: &Path) -> Result<Option<PathBuf>, String> {
     let owner = path.to_string_lossy();
     let candidates = session_candidates(path);
@@ -770,7 +791,23 @@ fn owned_session_folder(path: &Path) -> Result<Option<PathBuf>, String> {
             return Ok(Some(entry.path()));
         }
     }
-    Ok(candidates.iter().find(|candidate| candidate.join("session.json").is_file() && !folder_owned_by_other(candidate, &owner)).cloned())
+    Ok(None)
+}
+
+/// Reserve a fresh timestamped export folder. `create_dir` is exclusive, so a repeated
+/// millisecond stamp gets a numeric suffix instead of reusing an earlier export.
+pub(super) fn reserve_export_folder(exports: &Path, stamp: u128) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(exports).map_err(|e| e.to_string())?;
+    let base = stamp.to_string();
+    for suffix in 0..1000 {
+        let candidate = if suffix == 0 { exports.join(&base) } else { exports.join(format!("{base}_{suffix}")) };
+        match std::fs::create_dir(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    Err(tl!("Could not find an unused export folder.").to_string())
 }
 
 /// `bytes` for people: "840 KB", "148 MB", "2.4 GB".
@@ -790,9 +827,10 @@ pub fn handles(id: &str) -> bool {
     matches!(id, MENU_ID | "timelapse.exportWorkbench")
 }
 
-/// Window › Timelapse toggles the panel; `{"record": bool}` starts or stops recording,
-/// `{"capture": true}` takes a frame now and `{"export": true}` starts the video export (for the
-/// control channel; the export's progress shows in the panel).
+/// Window › Timelapse toggles the panel. Native dispatch parameters: `{"record": bool}` starts
+/// or stops recording, `{"capture": true}` takes a frame now, `{"export": true}` starts the video
+/// export and `{"clean": true}` deletes captured frames. These ids are denied to automation; the
+/// export's progress shows in the panel.
 pub fn menu(app: &mut PhotocraftApp, id: &str, params: &Value) -> Option<Result<Value, String>> {
     if !handles(id) {
         return None;
@@ -811,6 +849,7 @@ pub fn menu(app: &mut PhotocraftApp, id: &str, params: &Value) -> Option<Result<
         }
     } else if params.get("capture").and_then(Value::as_bool) == Some(true) {
         if let Err(e) = r.attach(app) {
+            crate::notices::error(app, e.clone());
             return Some(Err(e));
         }
         if let Some(st) = app.session.active() {
@@ -820,6 +859,7 @@ pub fn menu(app: &mut PhotocraftApp, id: &str, params: &Value) -> Option<Result<
     } else if params.get("export").and_then(Value::as_bool) == Some(true) {
         r.finish_export(app);
         if let Err(e) = r.attach(app) {
+            crate::notices::error(app, e.clone());
             return Some(Err(e));
         }
         r.open = true;
@@ -827,9 +867,21 @@ pub fn menu(app: &mut PhotocraftApp, id: &str, params: &Value) -> Option<Result<
             crate::notices::error(app, e.clone());
             return Some(Err(e));
         }
+    } else if params.get("clean").and_then(Value::as_bool) == Some(true) {
+        match r.clear_frames() {
+            Ok(failed) if failed > 0 => crate::notices::error(
+                app,
+                crate::i18n::fmt(tl!("Cleanup could not delete {count} frame file(s); they will be retried next time."), &[("count", &failed.to_string())]),
+            ),
+            Ok(_) => {}
+            Err(e) => {
+                crate::notices::error(app, e.clone());
+                return Some(Err(e));
+            }
+        }
     } else {
-        // The panel is docked now: the shell's Window › Timelapse row uses `window.panel.timelapse`,
-        // and `show` here is only for the control channel.
+        // The panel is docked now: the shell's Window › Timelapse row uses `window.panel.timelapse`;
+        // `show` is the native panel visibility parameter.
         let show = params.get("show").and_then(Value::as_bool);
         let shown = crate::panel_docking::show_panel(app, "timelapse", show).unwrap_or(false);
         r.open = shown;

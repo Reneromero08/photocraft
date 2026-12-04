@@ -1,6 +1,6 @@
 use super::*;
 use crate::timelapse::encode::{encode_frame, frame_document, hide_references, shrunk};
-use crate::timelapse::session::{clean_frames, cleanup_marker, quarantine_staged_frames, recover_staged_frames};
+use crate::timelapse::session::{clean_frames, cleanup_marker, clear_spool, quarantine_staged_frames, recover_staged_frames};
 
 #[cfg(test)]
 mod ui_tests {
@@ -57,7 +57,8 @@ mod ui_tests {
         let doc_path = dir.path().join("reopen.png");
         let folder = dir.path().join("reopen_timelapse");
         std::fs::create_dir_all(&folder).unwrap();
-        std::fs::write(folder.join("session.json"), r#"{"sessionId":"x","frameCount":3,"referenceTag":"REF_"}"#).unwrap();
+        let text = json!({"sessionId": "x", "frameCount": 3, "referenceTag": "REF_", "docPath": doc_path.to_string_lossy()}).to_string();
+        std::fs::write(folder.join("session.json"), text).unwrap();
         for n in 1..=3 {
             std::fs::write(folder.join(frame_name(n)), b"x").unwrap();
         }
@@ -94,6 +95,20 @@ mod ui_tests {
         assert_eq!(state.interval_seconds, 5);
         assert_eq!(state.reference_tag, "SKETCH_");
         assert!(!state.auto_start);
+    }
+
+    #[test]
+    fn start_button_dispatches_the_native_command() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("start.png");
+        std::fs::write(&path, b"x").unwrap();
+        let mut h = harness();
+        h.state_mut().run("file.new", json!({"width": 64, "height": 64})).unwrap();
+        h.state_mut().session.active_mut().unwrap().path = Some(path.to_string_lossy().into_owned());
+        h.run_steps(2);
+        h.get_by_role_and_label(Role::Button, "Start Recording").click();
+        h.run_steps(3);
+        assert!(lock(&Timelapse::handle(h.state())).recording, "the panel must dispatch the native record command");
     }
 
     #[test]
@@ -295,7 +310,95 @@ mod unit_tests {
         let jobs = ffmpeg_jobs(opts, Path::new("."), "both");
         assert_eq!(jobs[1].1[jobs[1].1.iter().position(|a| a == "-framerate").unwrap() + 1], "30.000");
         assert!(jobs[0].1.contains(&"24".to_string()));
+        let pattern = jobs[0].1.iter().position(|a| a == "frame_%06d.jpg").unwrap();
+        assert_eq!((jobs[0].1[pattern - 3].as_str(), jobs[0].1[pattern - 2].as_str()), ("-start_number", "1"));
         assert_eq!(jobs[1].0, "sped_up_30s.mp4");
+    }
+
+    #[test]
+    fn export_folders_are_reserved_exclusively() {
+        let dir = tempfile::tempdir().unwrap();
+        let exports = dir.path().join("exports");
+        std::fs::create_dir_all(exports.join("123")).unwrap();
+        let reserved = reserve_export_folder(&exports, 123).unwrap();
+        assert_eq!(reserved.file_name().unwrap(), "123_1");
+        assert!(reserved.is_dir());
+    }
+
+    #[test]
+    fn highest_frame_ignores_noncanonical_names() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("frame_2.jpg"), b"stray").unwrap();
+        std::fs::write(dir.path().join("frame_000003.jpg.part"), b"partial").unwrap();
+        std::fs::write(dir.path().join("frame_000000.jpg"), b"zero").unwrap();
+        assert_eq!(highest_frame(dir.path()).unwrap(), 0, "only finished canonical frames count");
+        std::fs::write(dir.path().join("frame_000002.jpg"), b"two").unwrap();
+        assert_eq!(highest_frame(dir.path()).unwrap(), 2);
+    }
+
+    #[test]
+    fn spool_cleanup_leaves_unrelated_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let spool = dir.path().join("spool");
+        std::fs::create_dir_all(&spool).unwrap();
+        std::fs::write(spool.join("notes.txt"), b"keep").unwrap();
+        std::fs::write(spool.join("12.jpg"), b"frame").unwrap();
+        std::fs::write(spool.join("13.jpg.part"), b"part").unwrap();
+        clear_spool(dir.path());
+        assert!(spool.join("notes.txt").exists(), "the recorder deletes only its own spool files");
+        assert!(!spool.join("12.jpg").exists());
+        assert!(!spool.join("13.jpg.part").exists());
+    }
+
+    #[test]
+    fn trash_cleanup_leaves_unrelated_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let trash = dir.path().join("trash");
+        std::fs::create_dir_all(&trash).unwrap();
+        std::fs::write(trash.join("notes.txt"), b"keep").unwrap();
+        std::fs::write(trash.join("frame_000001.jpg.deleting"), b"old").unwrap();
+        std::fs::write(trash.join("frame_000002.jpg.deleting.1"), b"old").unwrap();
+        std::fs::write(trash.join("frame_000003.jpg.part.deleting"), b"old").unwrap();
+        clean_frames(dir.path(), None).unwrap();
+        assert!(trash.join("notes.txt").exists(), "unrelated trash files are not ours");
+        assert!(!trash.join("frame_000001.jpg.deleting").exists());
+        assert!(!trash.join("frame_000002.jpg.deleting.1").exists());
+        assert!(!trash.join("frame_000003.jpg.part.deleting").exists());
+    }
+
+    #[test]
+    fn recovery_ignores_noncanonical_staged_names() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("frame_notes.jpg.backup.deleting"), b"not ours").unwrap();
+        recover_staged_frames(dir.path()).unwrap();
+        assert!(dir.path().join("frame_notes.jpg.backup.deleting").exists(), "only numbered frames are recovered");
+    }
+
+    #[test]
+    fn recovery_does_not_treat_a_partial_jpeg_as_live() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("frame_000002.jpg.part"), b"partial").unwrap();
+        std::fs::write(dir.path().join("frame_000001.jpg.deleting"), b"one").unwrap();
+        recover_staged_frames(dir.path()).unwrap();
+        assert!(!dir.path().join("frame_000001.jpg").exists(), "a .part file is not a live sequence");
+        assert!(!dir.path().join("frame_000001.jpg.deleting").exists());
+    }
+
+    #[test]
+    fn a_populated_ownerless_folder_is_not_adopted() {
+        let dir = tempfile::tempdir().unwrap();
+        let doc_path = dir.path().join("piece.png");
+        std::fs::write(&doc_path, b"x").unwrap();
+        let populated = dir.path().join("piece_timelapse");
+        std::fs::create_dir_all(&populated).unwrap();
+        std::fs::write(populated.join("frame_000001.jpg"), b"other document").unwrap();
+        assert!(owned_session_folder(&doc_path).unwrap().is_none(), "ownerless folders are not auto-resumed");
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        app.run("file.new", serde_json::json!({"width": 8, "height": 8})).unwrap();
+        app.session.active_mut().unwrap().path = Some(doc_path.to_string_lossy().into_owned());
+        let mut r = Recorder::default();
+        r.attach(&app).unwrap();
+        assert_ne!(r.session.as_ref().unwrap().folder, populated, "frames without an owner belong to someone else");
     }
 
     #[test]
@@ -431,6 +534,7 @@ mod unit_tests {
             folder: std::env::temp_dir().join(format!("photocraft-tl-stop-{}", std::process::id())),
             state: SessionFile::fresh(),
             bytes: 0,
+            fresh: false,
         }
     }
 
@@ -491,6 +595,8 @@ mod unit_tests {
         state.target_seconds = 5.0;
         // Both opens the Full clip, so the readout must show the Full duration, not the sped one.
         assert!((clip_seconds(&state, 214) - (214.0 / 24.0 + 3.0)).abs() < 0.001);
+        // With no finished frame there is nothing to show, even with preview/hold configured.
+        assert_eq!(clip_seconds(&state, 0), 0.0);
     }
 
     #[test]
@@ -572,8 +678,9 @@ mod unit_tests {
         assert!(graph.contains("setpts=N/(24.000*TB)[tail]"), "hold uses playback FPS");
         assert!(graph.contains("setpts=N/(30.000*TB)[main]"), "the sped main sequence uses its own rate");
         let at = args.iter().position(|a| a == "frame_%06d.jpg").unwrap();
-        assert_eq!(args[at - 2], "30.000", "the main input carries the sped rate");
-        assert_eq!(args[at - 3], "-framerate");
+        assert_eq!(args[at - 4], "30.000", "the main input carries the sped rate");
+        assert_eq!(args[at - 5], "-framerate");
+        assert_eq!((args[at - 3].as_str(), args[at - 2].as_str()), ("-start_number", "1"));
     }
 
     #[test]
