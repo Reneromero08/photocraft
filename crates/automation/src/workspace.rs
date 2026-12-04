@@ -702,7 +702,7 @@ pub fn authorize_engine_command(id: &str, params: &Value) -> Result<(), Automati
 /// cannot acquire such settings through the automation interface.
 pub fn authorize_desktop_engine_command(id: &str, params: &Value) -> Result<(), AutomationError> {
     authorize_engine_command(id, params)?;
-    if id.starts_with("image.mode.") {
+    if id.starts_with("image.mode.") || id == "window.timelapse" || id.starts_with("timelapse.") {
         return Err(command_error(id));
     }
     Ok(())
