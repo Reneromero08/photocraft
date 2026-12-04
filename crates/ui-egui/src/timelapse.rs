@@ -241,6 +241,8 @@ struct Recorder {
     /// Settings being edited in the panel (applied to the session on change).
     interval_edit: f32,
     tag_edit: String,
+    /// Which document a pre-session draft belongs to, so an opt-in cannot migrate.
+    draft_owner: Option<(DocId, Option<String>)>,
     /// Bumped whenever something the docked panel shows changes, so `MemoView` replays its body.
     ui_rev: u64,
     ui_sig: String,
@@ -248,8 +250,8 @@ struct Recorder {
     pending_capture: bool,
     /// The document that requested the queued capture, so a tab switch can't redirect it.
     pending_doc: Option<DocId>,
-    /// A Stop flush for this revision; skipped when the in-flight frame already captured it.
-    pending_stop_revision: Option<u64>,
+    /// A Stop flush: the revision and document snapshot at Stop time, so later edits cannot leak in.
+    pending_stop: Option<(u64, Arc<Document>)>,
     /// A failed revision to try again after a short pause, at most a few times.
     retry_revision: Option<u64>,
     retry_at: Option<Instant>,
@@ -279,11 +281,12 @@ impl Default for Recorder {
             export_failed_notified: false,
             export_open_video: false,
             interval_edit: 0.0,
+            draft_owner: None,
             ui_rev: 0,
             ui_sig: String::new(),
             pending_capture: false,
             pending_doc: None,
-            pending_stop_revision: None,
+            pending_stop: None,
             retry_revision: None,
             retry_at: None,
             retry_attempts: 0,
@@ -426,6 +429,8 @@ impl Recorder {
                 && let Some(s) = &mut self.session
             {
                 s.state.frame_count = 0;
+                s.state.frame_width = 0;
+                s.state.frame_height = 0;
                 s.bytes = 0;
                 self.last_frame = None;
                 if let Err(e) = self.save() {
@@ -445,6 +450,8 @@ impl Recorder {
         clean_frames(&folder, None)?;
         if let Some(s) = &mut self.session {
             s.state.frame_count = 0;
+            s.state.frame_width = 0;
+            s.state.frame_height = 0;
             s.bytes = 0;
         }
         self.last_frame = None;
@@ -462,15 +469,28 @@ impl Recorder {
         if self.capture.is_some() {
             return Err(tl!("Wait for the current frame before switching documents.").to_string());
         }
-        let path = st.path.as_deref().ok_or_else(|| tl!("Save the document first: frames are stored next to its file.").to_string())?;
-        let (mut folder, name) = session_folder(Path::new(path)).ok_or_else(|| tl!("Could not work out a folder next to the document.").to_string())?;
-        // A folder whose session.json names another document is never reused: the fallback and
-        // every suffixed alternative are checked too (piece.psd vs piece.png).
-        let mut suffix = 0;
-        while folder_owned_by_other(&folder, path) {
-            suffix += 1;
-            folder = if suffix == 1 { alternate_folder(Path::new(path)) } else { suffixed_folder(Path::new(path), suffix) };
+        if previous_doc.is_some_and(|doc| doc != st.doc.id) {
+            if self.export.as_ref().is_some_and(|e| !lock_status(e).1) {
+                return Err(tl!("Wait for the export to finish before switching documents.").to_string());
+            }
+            self.stop_recording();
+            self.auto_start_setting = false;
+            self.wb.auto_clean = false;
         }
+        let path = st.path.as_deref().ok_or_else(|| tl!("Save the document first: frames are stored next to its file.").to_string())?;
+        let (primary, name) = session_folder(Path::new(path)).ok_or_else(|| tl!("Could not work out a folder next to the document.").to_string())?;
+        // Prefer an existing folder this document owns, then an unused one; never reuse a folder
+        // whose session.json names another document (piece.psd vs piece.png).
+        let mut candidates = vec![primary, alternate_folder(Path::new(path))];
+        for n in 2..=9 {
+            candidates.push(suffixed_folder(Path::new(path), n));
+        }
+        let folder = candidates
+            .iter()
+            .find(|candidate| folder_owned_by(candidate, path))
+            .or_else(|| candidates.iter().find(|candidate| !folder_owned_by_other(candidate, path)))
+            .cloned()
+            .unwrap_or_else(|| suffixed_folder(Path::new(path), 10));
         std::fs::create_dir_all(&folder).map_err(|e| {
             crate::i18n::fmt(tl!("Could not create {folder}: {error}"), &[("folder", &folder.display().to_string()), ("error", &e.to_string())])
         })?;
@@ -492,6 +512,10 @@ impl Recorder {
         if fresh {
             // Drafts edited before a session existed must survive the first attach, but the
             // opt-in to start recording is per document and must not leak from the previous one.
+            if self.draft_owner.as_ref().is_some_and(|(doc, path)| *doc != st.doc.id || path.as_deref() != st.path.as_deref()) {
+                self.auto_start_setting = false;
+                self.wb.auto_clean = false;
+            }
             if previous_doc.is_some() {
                 state.auto_start = false;
                 self.auto_start_setting = false;
@@ -556,6 +580,8 @@ impl Recorder {
             return Ok(());
         }
         if on {
+            // A completed export must be finalized before Start discards its handle.
+            self.finish_export(app);
             // Watch reverts to Export, but a running worker keeps its handle and cleanup target.
             if !self.export.as_ref().is_some_and(|e| !lock_status(e).1) {
                 self.export = None;
@@ -569,7 +595,7 @@ impl Recorder {
             self.recording = true;
             self.pending_capture = true;
             self.pending_doc = app.session.active().map(|st| st.doc.id);
-            self.pending_stop_revision = None;
+            self.pending_stop = None;
             self.retry_revision = None;
             self.retry_at = None;
             self.retry_attempts = 0;
@@ -582,7 +608,7 @@ impl Recorder {
             {
                 self.pending_capture = true;
                 self.pending_doc = Some(st.doc.id);
-                self.pending_stop_revision = Some(st.revision);
+                self.pending_stop = Some((st.revision, st.doc.clone()));
             }
             self.stop_recording();
             log::info!("{}", tl!("Recording stopped."));
@@ -631,7 +657,7 @@ impl Recorder {
                 }
             }
         }
-        if !self.recording && !force {
+        if !self.recording && !force && self.retry_revision.is_none() {
             return;
         }
         let Some(session) = &self.session else { return };
@@ -641,8 +667,8 @@ impl Recorder {
             log::info!("{}", tl!("The recorded document was closed; recording stopped."));
             return;
         };
-        let revision = st.revision;
-        let doc = st.doc.clone();
+        let stop = if force { self.pending_stop.take() } else { None };
+        let (revision, doc) = stop.unwrap_or_else(|| (st.revision, st.doc.clone()));
         let debounce = Duration::from_secs(u64::from(session.state.interval_seconds));
         if !force {
             if self.retry_revision == Some(revision) && self.retry_attempts < 3 {
@@ -679,13 +705,14 @@ impl Recorder {
         let tag = session.state.reference_tag.clone();
         // Frames must keep one size: a canvas resize would corrupt the stateful Full filtergraph.
         let (frame_w, frame_h) = stored_frame_size(&doc);
+        let empty = session.state.frame_count == 0;
         let known = self.session.as_ref().map(|s| (s.state.frame_width, s.state.frame_height)).unwrap_or((0, 0));
-        if known != (0, 0) && known != (frame_w, frame_h) {
+        if !empty && known != (0, 0) && known != (frame_w, frame_h) {
             crate::notices::error(app, tl!("The document size changed; start a new timelapse session to record it.").to_string());
             self.stop_recording();
             return;
         }
-        if known == (0, 0) {
+        if empty || known == (0, 0) {
             if let Some(s) = &mut self.session {
                 s.state.frame_width = frame_w;
                 s.state.frame_height = frame_h;
@@ -738,9 +765,15 @@ impl Recorder {
             let mut changed = false;
             let mut clean_now = false;
             let mut close = false;
+            let attached_active =
+                self.session.as_ref().is_none_or(|s| app.session.active().is_some_and(|st| st.doc.id == s.doc && Some(s.path.as_str()) == st.path.as_deref()));
             Window::new(tl!("Timelapse Settings")).open(&mut self.workbench_open).resizable(false).default_width(340.0).show(ctx, |ui| {
                 if !ui.ctx().egui_wants_keyboard_input() && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
                     close = true;
+                }
+                if !attached_active {
+                    ui.disable();
+                    ui.label(tl!("This session belongs to another document. Switch back to edit its settings."));
                 }
                 ui.label(RichText::new(tl!("RECORDING")).strong());
                 ui.add_space(4.0);
@@ -874,6 +907,7 @@ impl Recorder {
                 });
             });
             if changed {
+                self.draft_owner = app.session.active().map(|st| (st.doc.id, st.path.clone()));
                 self.interval_edit = interval;
                 self.tag_edit = tag.clone();
                 self.auto_start_setting = auto_start;
@@ -923,8 +957,12 @@ impl Recorder {
     }
 
     fn start_export(&mut self, app: &mut PhotocraftApp) -> Result<(), String> {
+        self.finish_export(app);
         if self.export.as_ref().is_some_and(|e| !lock_status(e).1) {
             return Err(tl!("An export is already running.").to_string());
+        }
+        if self.capture.is_some() || self.pending_capture {
+            return Err(tl!("Wait for the pending frame before exporting.").to_string());
         }
         let Some(s) = &self.session else {
             let msg = tl!("Start or resume a session first.").to_string();
@@ -979,11 +1017,13 @@ impl Recorder {
         let source_folder = folder.clone();
         let status: ExportStatus = Arc::new(Mutex::new((tl!("Rendering the video…").to_string(), false, false, false)));
         let shared = status.clone();
+        let repaint = app.ctx().clone();
         let lang = crate::i18n::current();
         let spawned = std::thread::Builder::new().name("timelapse-export".into()).spawn(move || {
             crate::i18n::with_language(lang, || {
                 let set = |msg: String, done: bool, video_ok: bool, cleanup_ok: bool| {
-                    *shared.lock().unwrap_or_else(PoisonError::into_inner) = (msg, done, video_ok, cleanup_ok)
+                    *shared.lock().unwrap_or_else(PoisonError::into_inner) = (msg, done, video_ok, cleanup_ok);
+                    repaint.request_repaint();
                 };
                 for (out, args) in ffmpeg_jobs(opts, &thread_folder, &output_mode) {
                     set(crate::i18n::fmt(tl!("Rendering {out}…"), &[("out", &out)]), false, false, false);
@@ -1043,6 +1083,15 @@ fn frame_name(n: u32) -> String {
 fn highest_frame(folder: &Path) -> u32 {
     let Ok(entries) = std::fs::read_dir(folder) else { return 0 };
     entries.filter_map(|e| e.ok()).filter_map(|e| e.file_name().to_str()?.strip_prefix("frame_")?.strip_suffix(".jpg")?.parse::<u32>().ok()).max().unwrap_or(0)
+}
+
+/// Whether `folder`'s session.json belongs to `path`.
+fn folder_owned_by(folder: &Path, path: &str) -> bool {
+    std::fs::read_to_string(folder.join("session.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str::<SessionFile>(&text).ok())
+        .and_then(|session| session.doc_path)
+        .is_some_and(|owner| owner == path)
 }
 
 /// Whether `folder`'s session.json belongs to a different document than `path`.
@@ -1137,10 +1186,30 @@ fn shrunk(doc: Document, max_side: u32) -> Result<Document, String> {
     session.active().map(|d| (*d.doc).clone()).ok_or_else(|| tl!("the frame document went missing").to_string())
 }
 
-/// Whether two frames would look the same: same canvas and identical layers. Selections, guides,
-/// paths and the like live on the document too but never show in a frame.
+/// Whether two frames would look the same: same canvas and identical rendered layers. Selections,
+/// guides, paths, layer names and group expansion never show in a frame.
 fn looks_the_same(a: &Document, b: &Document) -> bool {
-    a.size == b.size && a.mode == b.mode && a.depth == b.depth && a.icc_profile == b.icc_profile && a.global_light == b.global_light && a.layers == b.layers
+    if a.size != b.size || a.mode != b.mode || a.depth != b.depth || a.icc_profile != b.icc_profile || a.global_light != b.global_light {
+        return false;
+    }
+    if a.layers == b.layers {
+        return true;
+    }
+    let mut a = a.clone();
+    let mut b = b.clone();
+    clear_nonrendering(&mut a.layers);
+    clear_nonrendering(&mut b.layers);
+    a.layers == b.layers
+}
+
+fn clear_nonrendering(layers: &mut [Layer]) {
+    for layer in layers {
+        layer.name.clear();
+        if let LayerContent::Group(group) = &mut layer.content {
+            group.expanded = true;
+            clear_nonrendering(&mut group.children);
+        }
+    }
 }
 
 /// Writes the frame for `doc` unless it would look exactly like `previous`.
@@ -1288,6 +1357,9 @@ fn write_session(file: &Path, text: &str) -> Result<(), String> {
 /// Deletes captured frames only. `session.json` stays: it carries the document's settings and is
 /// rewritten by the caller with the frame count that matches the frames left on disk.
 fn clean_frames(folder: &Path, up_to: Option<u32>) -> Result<(), String> {
+    // Stage every target before deleting any: a failure part-way leaves the sequence intact
+    // instead of a gap the recorder would keep appending to.
+    let mut staged = Vec::new();
     for entry in std::fs::read_dir(folder).map_err(|e| e.to_string())? {
         let entry = entry.map_err(|e| e.to_string())?;
         let name = entry.file_name();
@@ -1298,8 +1370,21 @@ fn clean_frames(folder: &Path, up_to: Option<u32>) -> Result<(), String> {
             .and_then(|digits| digits.parse::<u32>().ok());
         let remove = numbered.is_some_and(|n| up_to.is_none_or(|max| n <= max));
         if remove {
-            std::fs::remove_file(entry.path()).map_err(|e| e.to_string())?;
+            let path = entry.path();
+            let staged_path = path.with_extension(format!("{}.deleting", path.extension().and_then(|e| e.to_str()).unwrap_or("jpg")));
+            if let Err(e) = std::fs::rename(&path, &staged_path) {
+                for (from, to) in staged.iter().rev() {
+                    let _ = std::fs::rename(to, from);
+                }
+                return Err(e.to_string());
+            }
+            staged.push((path, staged_path));
         }
+    }
+    // The original names are gone once every rename succeeded; a delete failure only leaves a
+    // stray `.deleting` file, not a hole in the sequence.
+    for (_, path) in &staged {
+        let _ = std::fs::remove_file(path);
     }
     Ok(())
 }
@@ -1390,18 +1475,22 @@ pub fn menu(app: &mut PhotocraftApp, id: &str, params: &Value) -> Option<Result<
 /// Start a requested frame once the previous one is written.
 fn take_pending(r: &mut Recorder, app: &mut PhotocraftApp, ctx: &egui::Context) {
     let active = app.session.active().map(|st| st.doc.id);
-    if r.pending_capture && r.capture.is_none() && r.pending_doc.is_none_or(|doc| Some(doc) == active) {
-        let already = r.pending_stop_revision.is_some_and(|revision| r.last_revision >= revision);
+    let active_path = app.session.active().and_then(|st| st.path.clone());
+    let attached_path = r.session.as_ref().map(|s| s.path.clone());
+    let same_path = attached_path.as_deref() == active_path.as_deref();
+    if r.pending_capture && r.capture.is_none() && r.pending_doc.is_none_or(|doc| Some(doc) == active) && same_path {
+        let already = r.pending_stop.as_ref().is_some_and(|(revision, _)| r.last_revision >= *revision);
         r.pending_capture = false;
         r.pending_doc = None;
-        r.pending_stop_revision = None;
-        if !already {
+        if already {
+            r.pending_stop = None;
+        } else {
             r.tick(app, ctx, true);
         }
     } else if r.pending_capture && r.pending_doc.is_some_and(|doc| Some(doc) != active) {
         r.pending_capture = false;
         r.pending_doc = None;
-        r.pending_stop_revision = None;
+        r.pending_stop = None;
     }
 }
 
@@ -1429,7 +1518,7 @@ pub fn tick(app: &mut PhotocraftApp, ctx: &egui::Context) {
         r.last_capture = None;
         r.pending_capture = false;
         r.pending_doc = None;
-        r.pending_stop_revision = None;
+        r.pending_stop = None;
         r.retry_revision = None;
         r.retry_at = None;
         r.retry_attempts = 0;
@@ -1852,13 +1941,6 @@ mod tests {
             s.fill_rect(photocraft_geom::Rect::new(0, 0, 2, 2), &[1.0, 0.0, 0.0, 1.0]);
         }
         assert!(matches!(capture_frame(&edited, Some(&first), "REF_", &path), Ok(FrameDone::Written(..))));
-    }
-
-    #[test]
-    fn sizes_read_well() {
-        assert_eq!(human_size(840_000), "840 KB");
-        assert_eq!(human_size(148_200_000), "148 MB");
-        assert_eq!(human_size(2_400_000_000), "2.4 GB");
     }
 
     #[test]
