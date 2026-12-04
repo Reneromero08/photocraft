@@ -485,12 +485,15 @@ impl Recorder {
         // Prefer an existing folder this document owns, then an unused one; never reuse a folder
         // whose session.json names another document (piece.psd vs piece.png).
         let candidates = session_candidates(Path::new(path));
-        let folder = candidates
+        let mut folder = candidates
             .iter()
             .find(|candidate| folder_owned_by(candidate, path))
             .or_else(|| candidates.iter().find(|candidate| !folder_owned_by_other(candidate, path)))
-            .cloned()
-            .unwrap_or_else(|| suffixed_folder(Path::new(path), 10));
+            .cloned();
+        if folder.is_none() {
+            folder = (100..1000).map(|n| suffixed_folder(Path::new(path), n)).find(|candidate| !folder_owned_by_other(candidate, path));
+        }
+        let folder = folder.ok_or_else(|| tl!("Could not find an unused session folder next to the document.").to_string())?;
         std::fs::create_dir_all(&folder).map_err(|e| {
             crate::i18n::fmt(tl!("Could not create {folder}: {error}"), &[("folder", &folder.display().to_string()), ("error", &e.to_string())])
         })?;
@@ -1080,7 +1083,7 @@ impl Recorder {
 fn session_candidates(path: &Path) -> Vec<PathBuf> {
     let Some((primary, _)) = session_folder(path) else { return Vec::new() };
     let mut candidates = vec![primary, alternate_folder(path)];
-    for n in 2..=9 {
+    for n in 2..=99 {
         candidates.push(suffixed_folder(path, n));
     }
     candidates
@@ -1385,33 +1388,62 @@ fn clean_frames(folder: &Path, up_to: Option<u32>) -> Result<(), String> {
     // Stage every target before deleting any: a failure part-way leaves the sequence intact
     // instead of a gap the recorder would keep appending to.
     let mut staged = Vec::new();
+    let mut leftovers = Vec::new();
     for entry in std::fs::read_dir(folder).map_err(|e| e.to_string())? {
         let entry = entry.map_err(|e| e.to_string())?;
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        let numbered = name
-            .strip_prefix("frame_")
-            .and_then(|tail| tail.strip_suffix(".jpg").or_else(|| tail.strip_suffix(".jpg.part")))
-            .and_then(|digits| digits.parse::<u32>().ok());
-        let remove = numbered.is_some_and(|n| up_to.is_none_or(|max| n <= max));
-        if remove {
-            let path = entry.path();
-            let staged_path = path.with_extension(format!("{}.deleting", path.extension().and_then(|e| e.to_str()).unwrap_or("jpg")));
-            if let Err(e) = std::fs::rename(&path, &staged_path) {
-                for (from, to) in staged.iter().rev() {
-                    let _ = std::fs::rename(to, from);
-                }
-                return Err(e.to_string());
-            }
-            staged.push((path, staged_path));
+        let Some((n, already_staged)) = frame_number(&name) else { continue };
+        let remove = already_staged || up_to.is_none_or(|max| n <= max);
+        if !remove {
+            continue;
         }
+        let path = entry.path();
+        if already_staged {
+            leftovers.push(path);
+            continue;
+        }
+        let staged_path = path.with_extension(format!("{}.deleting", path.extension().and_then(|e| e.to_str()).unwrap_or("jpg")));
+        let _ = std::fs::remove_file(&staged_path);
+        if let Err(e) = std::fs::rename(&path, &staged_path) {
+            for (from, to) in staged.iter().rev() {
+                let _ = std::fs::rename(to, from);
+            }
+            return Err(e.to_string());
+        }
+        staged.push((path, staged_path));
     }
     // The original names are gone once every rename succeeded; a delete failure only leaves a
-    // stray `.deleting` file, not a hole in the sequence.
+    // stray `.deleting` file, not a hole in the sequence. Later runs reclaim those files.
+    let mut failed = 0;
     for (_, path) in &staged {
-        let _ = std::fs::remove_file(path);
+        if let Err(e) = std::fs::remove_file(path)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            failed += 1;
+        }
+    }
+    for path in &leftovers {
+        if let Err(e) = std::fs::remove_file(path)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            failed += 1;
+        }
+    }
+    if failed > 0 {
+        log::warn!("timelapse cleanup left {failed} staged frame file(s) for the next run");
     }
     Ok(())
+}
+
+/// `frame_NNNNNN.jpg`, its `.part` write, or a staged `.deleting` leftover: the number and whether
+/// the file is already staged.
+fn frame_number(name: &str) -> Option<(u32, bool)> {
+    let (digits, suffix) = name.strip_prefix("frame_")?.split_once(".jpg")?;
+    let number = digits.parse().ok()?;
+    let staged = suffix.contains("deleting");
+    let known = suffix.is_empty() || matches!(suffix, ".part" | ".deleting" | ".part.deleting");
+    known.then_some((number, staged))
 }
 
 /// The file Watch opens: a sped-only export has no full clip.
