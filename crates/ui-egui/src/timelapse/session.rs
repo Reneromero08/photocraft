@@ -134,6 +134,8 @@ pub(super) struct Attached {
     pub(super) state: SessionFile,
     /// Bytes the session's frames take on disk.
     pub(super) bytes: u64,
+    /// `attach` had to create `session.json` rather than load one.
+    pub(super) fresh: bool,
 }
 
 /// A folder for documents whose stem collides with a different extension's session.
@@ -154,6 +156,22 @@ pub(super) fn frame_name(n: u32) -> String {
     format!("frame_{n:06}.jpg")
 }
 
+/// Remove only the recorder's own spool files (`<seq>.jpg` or `<seq>.jpg.part`). A spool folder
+/// can contain unrelated files; they are not ours to delete.
+pub(super) fn clear_spool(folder: &Path) {
+    let spool = folder.join("spool");
+    let Ok(entries) = std::fs::read_dir(&spool) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let stem = name.strip_suffix(".part").unwrap_or(name);
+        let Some(stem) = stem.strip_suffix(".jpg") else { continue };
+        if stem.parse::<u64>().is_ok() {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
 /// The highest `frame_NNNNNN.jpg` number in `folder` (0 when there is none). A scan error is
 /// returned instead of treating unreadable entries as missing frames.
 pub(super) fn highest_frame(folder: &Path) -> Result<u32, String> {
@@ -161,8 +179,11 @@ pub(super) fn highest_frame(folder: &Path) -> Result<u32, String> {
     for entry in std::fs::read_dir(folder).map_err(|e| e.to_string())? {
         let entry = entry.map_err(|e| e.to_string())?;
         let name = entry.file_name();
-        if let Some(n) =
-            name.to_str().and_then(|name| name.strip_prefix("frame_")).and_then(|tail| tail.strip_suffix(".jpg")).and_then(|digits| digits.parse::<u32>().ok())
+        // Only a finished canonical `frame_NNNNNN.jpg` counts; `.jpg.part` and noncanonical
+        // names cannot make the sequence look longer than the files the exporter will read.
+        if let Some(name) = name.to_str()
+            && name.ends_with(".jpg")
+            && let Some((n, false)) = frame_number(name)
         {
             highest = highest.max(n);
         }
@@ -211,11 +232,26 @@ pub(super) fn quarantine_staged_frames(folder: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Whether `name` is a frame name `quarantine_staged_frames` writes, including its numeric
+/// collision suffix. Unrelated files in `trash/` are not ours to delete.
+fn is_staged_trash_name(name: &str) -> bool {
+    // quarantine_staged_frames adds a numeric suffix when a name already exists in trash/.
+    let base = match name.rsplit_once('.') {
+        Some((prefix, suffix)) if !suffix.is_empty() && suffix.chars().all(|c| c.is_ascii_digit()) => prefix,
+        _ => name,
+    };
+    matches!(frame_number(base), Some((_, true)))
+}
+
 /// Delete the staged frames a previous cleanup moved into `trash/`. Returns how many files
 /// still could not be removed; the next cleanup tries them again.
-fn clean_trash(folder: &Path) -> u32 {
+fn clean_trash(folder: &Path) -> Result<u32, String> {
     let trash = folder.join("trash");
-    let Ok(entries) = std::fs::read_dir(&trash) else { return 0 };
+    let entries = match std::fs::read_dir(&trash) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(e.to_string()),
+    };
     let mut failed = 0;
     for entry in entries {
         let Ok(entry) = entry else {
@@ -226,13 +262,17 @@ fn clean_trash(folder: &Path) -> u32 {
         if !path.is_file() {
             continue;
         }
+        let name = entry.file_name();
+        if !name.to_str().is_some_and(is_staged_trash_name) {
+            continue;
+        }
         if let Err(e) = std::fs::remove_file(&path)
             && e.kind() != std::io::ErrorKind::NotFound
         {
             failed += 1;
         }
     }
-    failed
+    Ok(failed)
 }
 
 /// Roll back a cleanup that was interrupted before it could delete its staged frames. When live
@@ -246,11 +286,13 @@ pub(super) fn recover_staged_frames(folder: &Path) -> Result<(), String> {
         let entry = entry.map_err(|e| e.to_string())?;
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
-        if name.starts_with("frame_") && name.ends_with(".jpg") {
+        if name.ends_with(".jpg")
+            && let Some((_, false)) = frame_number(name)
+        {
             live = true;
         } else if let Some(original) = name.strip_suffix(".deleting")
-            && original.starts_with("frame_")
-            && original.contains(".jpg")
+            && original.ends_with(".jpg")
+            && let Some((_, false)) = frame_number(original)
         {
             staged.push((folder.join(original), entry.path()));
         }
@@ -435,7 +477,13 @@ pub(super) fn clean_frames(folder: &Path, up_to: Option<u32>) -> Result<u32, Str
     }
     // Retry leftovers from earlier cleanups before this run's failed files move to trash/, so
     // a file that still cannot be deleted is counted once, not twice.
-    failed += clean_trash(folder);
+    match clean_trash(folder) {
+        Ok(n) => failed += n,
+        Err(e) => {
+            log::warn!("timelapse cleanup could not scan trash: {e}");
+            failed += 1;
+        }
+    }
     if failed > 0 {
         log::warn!("timelapse cleanup left {failed} staged frame file(s) for the next run");
     }
@@ -450,6 +498,11 @@ pub(super) fn clean_frames(folder: &Path, up_to: Option<u32>) -> Result<u32, Str
 pub(super) fn frame_number(name: &str) -> Option<(u32, bool)> {
     let (digits, suffix) = name.strip_prefix("frame_")?.split_once(".jpg")?;
     let number = digits.parse().ok()?;
+    // Only the canonical six-digit name is ours; `frame_2.jpg` must not shadow frame 2, and
+    // frame 0 is never a live frame.
+    if number == 0 || digits != format!("{number:06}") {
+        return None;
+    }
     let staged = suffix.contains("deleting");
     let known = suffix.is_empty() || matches!(suffix, ".part" | ".deleting" | ".part.deleting");
     known.then_some((number, staged))

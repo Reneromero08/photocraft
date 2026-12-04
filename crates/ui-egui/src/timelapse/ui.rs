@@ -36,7 +36,7 @@ impl Default for WorkbenchSettings {
 impl Recorder {
     /// The external Settings window. It is not a panel body: it opens from the mini bar's gear
     /// button or Window › Timelapse Settings….
-    pub(super) fn overlay_windows(&mut self, app: &mut PhotocraftApp, ctx: &egui::Context) {
+    pub(super) fn overlay_windows(&mut self, app: &mut PhotocraftApp, ctx: &egui::Context) -> Option<Value> {
         if self.workbench_open {
             let mut interval = self.interval_edit;
             let mut tag = self.tag_edit.clone();
@@ -202,46 +202,57 @@ impl Recorder {
                 });
             });
             if changed {
+                let was_attached = self.session.is_some();
                 if auto_start
-                    && self.session.is_none()
+                    && !was_attached
                     && app.session.active().and_then(|st| st.path.as_deref()).is_some()
                     && let Err(e) = self.attach(app)
                 {
                     crate::notices::error(app, e);
                 }
+                // A late attach can load a session another instance created. Apply only the
+                // opt-in the user just changed; its saved interval, tag and export settings win
+                // over the draft. A genuinely new session still takes the whole draft.
+                let late_existing = !was_attached && self.session.as_ref().is_some_and(|s| !s.fresh);
                 self.draft_owner = app.session.active().map(|st| (st.doc.id, st.path.clone()));
-                self.interval_edit = interval.min(3600);
-                self.tag_edit = tag.clone();
+                if !late_existing {
+                    self.interval_edit = interval.min(3600);
+                    self.tag_edit = tag.clone();
+                }
                 self.auto_start_setting = auto_start;
                 if let Some(s) = &mut self.session {
-                    s.state.interval_seconds = interval.min(3600);
-                    s.state.reference_tag = tag.trim().to_string();
+                    if !late_existing {
+                        s.state.interval_seconds = interval.min(3600);
+                        s.state.reference_tag = tag.trim().to_string();
+                    }
                     s.state.auto_start = auto_start;
                 }
-                self.wb = WorkbenchSettings {
-                    resolution: resolution.clone(),
-                    length_mode: length_mode.clone(),
-                    target: target.max(0.1),
-                    fps: fps.max(1),
-                    hold: hold.max(0.0),
-                    preview: preview.max(0.0),
-                    quality: quality.clone(),
-                    auto_clean: clean,
-                    open_after_export: open_after,
-                    output_mode: output_mode.clone(),
-                };
-                if let Some(s) = &mut self.session {
-                    s.state.auto_start = auto_start;
-                    s.state.export_resolution = resolution;
-                    s.state.length_mode = length_mode;
-                    s.state.target_seconds = target.max(0.1);
-                    s.state.playback_fps = fps.max(1);
-                    s.state.hold_seconds = hold.max(0.0);
-                    s.state.preview_seconds = preview.max(0.0);
-                    s.state.quality = quality;
-                    s.state.auto_clean = clean;
-                    s.state.open_after_export = open_after;
-                    s.state.output_mode = output_mode;
+                if !late_existing {
+                    self.wb = WorkbenchSettings {
+                        resolution: resolution.clone(),
+                        length_mode: length_mode.clone(),
+                        target: target.max(0.1),
+                        fps: fps.max(1),
+                        hold: hold.max(0.0),
+                        preview: preview.max(0.0),
+                        quality: quality.clone(),
+                        auto_clean: clean,
+                        open_after_export: open_after,
+                        output_mode: output_mode.clone(),
+                    };
+                    if let Some(s) = &mut self.session {
+                        s.state.auto_start = auto_start;
+                        s.state.export_resolution = resolution;
+                        s.state.length_mode = length_mode;
+                        s.state.target_seconds = target.max(0.1);
+                        s.state.playback_fps = fps.max(1);
+                        s.state.hold_seconds = hold.max(0.0);
+                        s.state.preview_seconds = preview.max(0.0);
+                        s.state.quality = quality;
+                        s.state.auto_clean = clean;
+                        s.state.open_after_export = open_after;
+                        s.state.output_mode = output_mode;
+                    }
                 }
                 if let Err(e) = self.save() {
                     crate::notices::error(app, e);
@@ -254,26 +265,24 @@ impl Recorder {
                 self.workbench_open = false;
             }
             if clean_now {
-                match self.clear_frames() {
-                    Ok(failed) if failed > 0 => crate::notices::error(
-                        app,
-                        crate::i18n::fmt(
-                            tl!("Cleanup could not delete {count} frame file(s); they will be retried next time."),
-                            &[("count", &failed.to_string())],
-                        ),
-                    ),
-                    Ok(_) => {}
-                    Err(e) => crate::notices::error(app, e),
-                }
+                return Some(serde_json::json!({"clean": true}));
             }
         }
+        None
     }
 }
 
 /// The Settings window is an overlay, drawn after the shell so it stays above the docked panel.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn overlay_windows(app: &mut PhotocraftApp, ctx: &egui::Context) {
-    lock(&Timelapse::handle(app)).overlay_windows(app, ctx);
+    let action = {
+        let handle = Timelapse::handle(app);
+        let mut r = lock(&handle);
+        r.overlay_windows(app, ctx)
+    };
+    if let Some(action) = action {
+        let _ = crate::menus::invoke(app, ctx, MENU_ID, action);
+    }
 }
 
 /// A themed combo box that reports a real edit (egui's ComboBox is disallowed by CI).
@@ -369,11 +378,13 @@ pub fn panel(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
                     }
                 });
             }
-            let folder =
-                craft::ui::buttons::IconButton::new(craft::behavior::IconId::new("folder")).label(tl!("Open frames folder")).id_salt("timelapse-folder");
-            if folder.show(ui).response.on_hover_text(tl!("Open the folder with frames, session.json and exports.")).clicked() {
-                reveal = true;
-            }
+            ui.add_enabled_ui(r.session.is_some(), |ui| {
+                let folder =
+                    craft::ui::buttons::IconButton::new(craft::behavior::IconId::new("folder")).label(tl!("Open frames folder")).id_salt("timelapse-folder");
+                if folder.show(ui).response.on_hover_text(tl!("Open the folder with frames, session.json and exports.")).clicked() {
+                    reveal = true;
+                }
+            });
             let settings_button =
                 craft::ui::buttons::IconButton::new(craft::behavior::IconId::new("settings")).label(tl!("Settings")).id_salt("timelapse-settings");
             if settings_button.show(ui).response.on_hover_text(tl!("Open the settings menu.")).clicked() {
@@ -396,17 +407,20 @@ pub fn panel(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     if settings {
         r.workbench_open = true;
     }
+    let recording_now = r.recording;
+    let video = r.last_export_video.clone();
+    let folder = r.session.as_ref().map(|s| s.folder.clone());
+    drop(r);
+    let ctx = ui.ctx().clone();
+    // Dispatch through the one native command handler, so the panel and the shell use the same
+    // action path. These ids stay denied to automation.
     if toggle {
-        let on = !r.recording;
-        if let Err(e) = r.set_recording(app, on) {
-            crate::notices::error(app, e);
-        }
+        let _ = crate::menus::invoke(app, &ctx, MENU_ID, serde_json::json!({"record": !recording_now}));
     }
-    take_pending(&mut r, app, ui.ctx());
-    if export && let Err(e) = r.start_export(app) {
-        crate::notices::error(app, e);
+    if export {
+        let _ = crate::menus::invoke(app, &ctx, MENU_ID, serde_json::json!({"export": true}));
     }
-    if watch && let Some(video) = &r.last_export_video {
+    if watch && let Some(video) = video {
         let video = video.to_string_lossy().into_owned();
         let opened = app.services.open_url.as_ref().map(|open| open(&video));
         if let Some(Err(e)) = opened {
@@ -415,8 +429,8 @@ pub fn panel(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
             crate::notices::error(app, message);
         }
     }
-    if reveal && let Some(s) = &r.session {
-        let folder = s.folder.to_string_lossy().into_owned();
+    if reveal && let Some(folder) = folder {
+        let folder = folder.to_string_lossy().into_owned();
         let opened = app.services.open_url.as_ref().map(|open| open(&folder));
         if let Some(Err(e)) = opened {
             let message = crate::i18n::fmt(tl!("Could not open the folder: {error}"), &[("error", &e)]);

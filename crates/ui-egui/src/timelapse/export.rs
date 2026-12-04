@@ -75,7 +75,8 @@ pub(super) fn ffmpeg_jobs(opts: ExportOptions, out_folder: &Path, mode: &str) ->
         }
         let main = next_input;
         // The main sequence needs its own rate; a leading -framerate would apply to the preview input.
-        args.extend(["-framerate", &rate, "-i", "frame_%06d.jpg"].iter().map(|s| s.to_string()));
+        // Start at 1: frame_000000.jpg is not part of our sequence and must not shift the numbering.
+        args.extend(["-framerate", &rate, "-start_number", "1", "-i", "frame_%06d.jpg"].iter().map(|s| s.to_string()));
         next_input += 1;
         // `tpad` after `concat` silently emits no extra frames, so the hold is a third explicit
         // input of the same finished frame.
@@ -153,6 +154,9 @@ pub(super) fn effective_target(state: &SessionFile, frames: u32) -> f32 {
 /// Length of the clip the current settings will produce: the full clip plays every frame at
 /// playback FPS, while a sped-only export uses the chosen target length.
 pub(super) fn clip_seconds(state: &SessionFile, frames: u32) -> f64 {
+    if frames == 0 {
+        return 0.0;
+    }
     let playback = state.playback_fps.max(1) as f64;
     let target = f64::from(effective_target(state, frames));
     // A sped export can only go as fast as one frame per playback tick; beyond that the clip is
