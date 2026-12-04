@@ -469,22 +469,22 @@ impl Recorder {
         if self.capture.is_some() {
             return Err(tl!("Wait for the current frame before switching documents.").to_string());
         }
+        if previous.is_some() && self.export.as_ref().is_some_and(|e| !lock_status(e).1) {
+            return Err(tl!("Wait for the export to finish before switching documents.").to_string());
+        }
         if previous_doc.is_some_and(|doc| doc != st.doc.id) {
-            if self.export.as_ref().is_some_and(|e| !lock_status(e).1) {
-                return Err(tl!("Wait for the export to finish before switching documents.").to_string());
-            }
             self.stop_recording();
             self.auto_start_setting = false;
             self.wb.auto_clean = false;
         }
         let path = st.path.as_deref().ok_or_else(|| tl!("Save the document first: frames are stored next to its file.").to_string())?;
-        let (primary, name) = session_folder(Path::new(path)).ok_or_else(|| tl!("Could not work out a folder next to the document.").to_string())?;
+        if !Path::new(path).is_absolute() {
+            return Err(tl!("Save the document with an absolute path before recording.").to_string());
+        }
+        let (_, name) = session_folder(Path::new(path)).ok_or_else(|| tl!("Could not work out a folder next to the document.").to_string())?;
         // Prefer an existing folder this document owns, then an unused one; never reuse a folder
         // whose session.json names another document (piece.psd vs piece.png).
-        let mut candidates = vec![primary, alternate_folder(Path::new(path))];
-        for n in 2..=9 {
-            candidates.push(suffixed_folder(Path::new(path), n));
-        }
+        let candidates = session_candidates(Path::new(path));
         let folder = candidates
             .iter()
             .find(|candidate| folder_owned_by(candidate, path))
@@ -512,7 +512,7 @@ impl Recorder {
         if fresh {
             // Drafts edited before a session existed must survive the first attach, but the
             // opt-in to start recording is per document and must not leak from the previous one.
-            if self.draft_owner.as_ref().is_some_and(|(doc, path)| *doc != st.doc.id || path.as_deref() != st.path.as_deref()) {
+            if self.draft_owner.as_ref().is_some_and(|(doc, path)| *doc != st.doc.id || path.as_deref().is_some_and(|p| Some(p) != st.path.as_deref())) {
                 self.auto_start_setting = false;
                 self.wb.auto_clean = false;
             }
@@ -644,31 +644,46 @@ impl Recorder {
                         }
                         Ok(FrameDone::Unchanged) => {
                             self.last_revision = self.last_revision.max(revision);
+                            self.retry_revision = None;
+                            self.retry_at = None;
+                            self.retry_attempts = 0;
                         }
                         Err(e) => {
                             crate::notices::error(app, crate::i18n::fmt(tl!("Frame {n} failed: {error}"), &[("n", &n.to_string()), ("error", &e)]));
                             // Keep the revision eligible, but retry only after a pause and only a
                             // few times, so a full disk doesn't spin at UI frame rate.
-                            self.retry_revision = Some(revision);
-                            self.retry_at = Some(Instant::now() + Duration::from_secs(5));
                             self.retry_attempts = self.retry_attempts.saturating_add(1);
+                            if self.retry_attempts >= 3 {
+                                self.retry_revision = None;
+                                self.retry_at = None;
+                                self.retry_attempts = 0;
+                            } else {
+                                self.retry_revision = Some(revision);
+                                self.retry_at = Some(Instant::now() + Duration::from_secs(5));
+                            }
                         }
                     }
                 }
             }
         }
-        if !self.recording && !force && self.retry_revision.is_none() {
-            return;
-        }
         let Some(session) = &self.session else { return };
         let Some(st) = app.session.documents().iter().find(|d| d.doc.id == session.doc) else {
-            self.stop_recording();
-            self.session = None;
-            log::info!("{}", tl!("The recorded document was closed; recording stopped."));
+            if self.recording {
+                self.stop_recording();
+                log::info!("{}", tl!("The recorded document was closed; recording stopped."));
+            }
+            // Leave the attachment for pub::tick's stale path, which finalizes the export and
+            // clears every per-document field in one place.
             return;
         };
         let stop = if force { self.pending_stop.take() } else { None };
         let (revision, doc) = stop.unwrap_or_else(|| (st.revision, st.doc.clone()));
+        if !self.recording && !force && !(self.retry_revision == Some(revision) && self.retry_attempts < 3) {
+            self.retry_revision = None;
+            self.retry_at = None;
+            self.retry_attempts = 0;
+            return;
+        }
         let debounce = Duration::from_secs(u64::from(session.state.interval_seconds));
         if !force {
             if self.retry_revision == Some(revision) && self.retry_attempts < 3 {
@@ -1061,6 +1076,16 @@ impl Recorder {
     }
 }
 
+/// Every session folder a document may own: primary, extension fallback, then numbered fallbacks.
+fn session_candidates(path: &Path) -> Vec<PathBuf> {
+    let Some((primary, _)) = session_folder(path) else { return Vec::new() };
+    let mut candidates = vec![primary, alternate_folder(path)];
+    for n in 2..=9 {
+        candidates.push(suffixed_folder(path, n));
+    }
+    candidates
+}
+
 /// A folder for documents whose stem collides with a different extension's session.
 fn alternate_folder(path: &Path) -> PathBuf {
     let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "untitled".into());
@@ -1451,6 +1476,7 @@ pub fn menu(app: &mut PhotocraftApp, id: &str, params: &Value) -> Option<Result<
         r.pending_capture = true;
         r.pending_doc = app.session.active().map(|st| st.doc.id);
     } else if params.get("export").and_then(Value::as_bool) == Some(true) {
+        r.finish_export(app);
         if let Err(e) = r.attach(app) {
             return Some(Err(e));
         }
@@ -1508,6 +1534,14 @@ pub fn tick(app: &mut PhotocraftApp, ctx: &egui::Context) {
     let active = app.session.active();
     let active_id = active.as_ref().map(|st| st.doc.id);
     let active_path = active.as_ref().and_then(|st| st.path.clone());
+    // A draft typed for an unattached document must not follow the user to another one.
+    if r.session.is_none()
+        && r.draft_owner.as_ref().is_some_and(|(doc, path)| Some(*doc) != active_id || path.as_deref().is_some_and(|p| Some(p) != active_path.as_deref()))
+    {
+        r.auto_start_setting = false;
+        r.wb.auto_clean = false;
+        r.draft_owner = None;
+    }
     // A frame worker may still be writing to the old document's folder; defer the switch.
     let stale = r.session.as_ref().is_some_and(|s| Some(s.doc) != active_id || s.path.as_str() != active_path.as_deref().unwrap_or_default());
     let switching = stale && (r.capture.is_some() || !export_done);
@@ -1537,11 +1571,10 @@ pub fn tick(app: &mut PhotocraftApp, ctx: &egui::Context) {
         r.auto_start_checked = Some(auto_key);
         // Reopening a saved document must load its session even when auto-start is off: otherwise
         // the panel shows "no session" and Clean frames stays disabled until Start is pressed.
-        let saved = active
-            .as_ref()
-            .and_then(|st| st.path.as_deref())
-            .and_then(|path| session_folder(Path::new(path)))
-            .is_some_and(|(folder, _)| folder.join("session.json").is_file());
+        let saved = active.as_ref().and_then(|st| st.path.as_deref()).is_some_and(|path| {
+            Path::new(path).is_absolute()
+                && session_candidates(Path::new(path)).iter().any(|folder| folder.join("session.json").is_file() && !folder_owned_by_other(folder, path))
+        });
         if saved && let Err(e) = r.attach(app) {
             log::info!("{}", e);
         }
