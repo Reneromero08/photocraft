@@ -65,7 +65,7 @@ pub(super) fn ffmpeg_jobs(opts: ExportOptions, out_folder: &Path, mode: &str) ->
     let hold_len = format!("{hold:.3}");
     let last = opts.last_frame();
     let job = |rate: String, pts_rate: f64, extra: Vec<String>, out: &str| {
-        let mut args: Vec<String> = ["-y", "-hide_banner", "-loglevel", "error"].iter().map(|s| s.to_string()).collect();
+        let mut args: Vec<String> = ["-y", "-hide_banner", "-loglevel", "error", "-xerror"].iter().map(|s| s.to_string()).collect();
         let mut next_input = 0;
         if preview > 0.0 {
             // `-framerate` gives the still's frame a duration even when `-t` yields one frame,

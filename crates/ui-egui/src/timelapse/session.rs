@@ -1,5 +1,30 @@
 use super::*;
 
+/// One writer per session folder. The OS holds an exclusive lock on the file and releases it
+/// when this handle drops or the process exits/crashes; the file itself may remain.
+#[derive(Debug)]
+pub(super) struct SessionLock {
+    file: std::fs::File,
+}
+
+impl SessionLock {
+    pub(super) fn acquire(folder: &Path) -> Result<Self, String> {
+        let path = folder.join(".timelapse.lock");
+        let file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&path).map_err(|e| e.to_string())?;
+        match file.try_lock() {
+            Ok(()) => Ok(Self { file }),
+            Err(std::fs::TryLockError::WouldBlock) => Err(tl!("Another PhotoCraft window is already using this timelapse session.").to_string()),
+            Err(std::fs::TryLockError::Error(e)) => Err(e.to_string()),
+        }
+    }
+}
+
+impl Drop for SessionLock {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
 /// `session.json`, a stable per-document schema. Unknown fields are kept.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -178,6 +203,9 @@ pub(super) fn highest_frame(folder: &Path) -> Result<u32, String> {
     let mut highest = 0;
     for entry in std::fs::read_dir(folder).map_err(|e| e.to_string())? {
         let entry = entry.map_err(|e| e.to_string())?;
+        if !entry.file_type().is_ok_and(|kind| kind.is_file()) {
+            continue;
+        }
         let name = entry.file_name();
         // Only a finished canonical `frame_NNNNNN.jpg` counts; `.jpg.part` and noncanonical
         // names cannot make the sequence look longer than the files the exporter will read.
@@ -205,6 +233,9 @@ pub(super) fn quarantine_staged_frames(folder: &Path) -> Result<(), String> {
     let mut staged = Vec::new();
     for entry in std::fs::read_dir(folder).map_err(|e| e.to_string())? {
         let entry = entry.map_err(|e| e.to_string())?;
+        if !entry.file_type().is_ok_and(|kind| kind.is_file()) {
+            continue;
+        }
         let name = entry.file_name();
         let name = name.to_string_lossy();
         let Some(original) = name.strip_suffix(".deleting") else { continue };
@@ -275,22 +306,20 @@ fn clean_trash(folder: &Path) -> Result<u32, String> {
     Ok(failed)
 }
 
-/// Roll back a cleanup that was interrupted before it could delete its staged frames. When live
-/// frames remain, `.deleting` files are restored so no stroke is lost; when the sequence is
-/// already empty, the leftover staged files are removed.
+/// Recover a cleanup that was interrupted. Without `cleanup.complete`, every staged frame is
+/// restored, whether staging stopped early or late, because the cleanup never committed to
+/// deleting them. With the marker, deletion is best effort and leftovers are retried later.
 pub(super) fn recover_staged_frames(folder: &Path) -> Result<(), String> {
     let complete = cleanup_marker(folder).is_file();
-    let mut live = false;
     let mut staged = Vec::new();
     for entry in std::fs::read_dir(folder).map_err(|e| e.to_string())? {
         let entry = entry.map_err(|e| e.to_string())?;
+        if !entry.file_type().is_ok_and(|kind| kind.is_file()) {
+            continue;
+        }
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
-        if name.ends_with(".jpg")
-            && let Some((_, false)) = frame_number(name)
-        {
-            live = true;
-        } else if let Some(original) = name.strip_suffix(".deleting")
+        if let Some(original) = name.strip_suffix(".deleting")
             && original.ends_with(".jpg")
             && let Some((_, false)) = frame_number(original)
         {
@@ -299,23 +328,25 @@ pub(super) fn recover_staged_frames(folder: &Path) -> Result<(), String> {
     }
     if complete {
         // The cleanup finished staging, so these are its leftovers, not an interrupted
-        // sequence: discard them even if moving them to `trash/` failed.
+        // sequence. Best effort: a failure must not block the intact new sequence, and the
+        // file stays staged for the next cleanup to retry.
         for (_, deleting) in staged {
             if let Err(e) = std::fs::remove_file(&deleting)
                 && e.kind() != std::io::ErrorKind::NotFound
             {
-                return Err(e.to_string());
-            }
-        }
-    } else if live {
-        for (original, deleting) in staged {
-            if !original.exists() {
-                std::fs::rename(&deleting, &original).map_err(|e| e.to_string())?;
+                log::warn!("timelapse recovery could not remove {}: {e}", deleting.display());
             }
         }
     } else {
-        for (_, deleting) in staged {
-            std::fs::remove_file(deleting).map_err(|e| e.to_string())?;
+        // No marker means the cleanup never committed to deleting: restore every staged frame,
+        // whether or not any live frames remain. This is the same rule for a partial and a
+        // complete staging pass, and it never loses a frame the user did not finish deleting.
+        for (original, deleting) in staged {
+            if original.exists() {
+                let _ = std::fs::remove_file(&deleting);
+            } else {
+                std::fs::rename(&deleting, &original).map_err(|e| e.to_string())?;
+            }
         }
     }
     Ok(())
@@ -354,12 +385,21 @@ pub(super) fn frames_contiguous(folder: &Path, highest: u32) -> bool {
 /// Bytes taken by the `frame_*.jpg` files in `folder`.
 pub(super) fn frames_bytes(folder: &Path) -> u64 {
     let Ok(entries) = std::fs::read_dir(folder) else { return 0 };
-    entries
-        .filter_map(|e| e.ok())
-        .filter(|e| e.file_name().to_str().is_some_and(|n| n.starts_with("frame_") && n.ends_with(".jpg")))
-        .filter_map(|e| e.metadata().ok())
-        .map(|m| m.len())
-        .fold(0, u64::saturating_add)
+    let mut total: u64 = 0;
+    for entry in entries.flatten() {
+        if !entry.file_type().is_ok_and(|kind| kind.is_file()) {
+            continue;
+        }
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if name.ends_with(".jpg")
+            && matches!(frame_number(name), Some((_, false)))
+            && let Ok(metadata) = entry.metadata()
+        {
+            total = total.saturating_add(metadata.len());
+        }
+    }
+    total
 }
 
 /// The pixel size in a JPEG's start-of-frame marker, for sessions whose metadata lost it.
@@ -418,6 +458,9 @@ pub(super) fn clean_frames(folder: &Path, up_to: Option<u32>) -> Result<u32, Str
     let mut targets = Vec::new();
     for entry in std::fs::read_dir(folder).map_err(|e| e.to_string())? {
         let entry = entry.map_err(|e| e.to_string())?;
+        if !entry.file_type().is_ok_and(|kind| kind.is_file()) {
+            continue;
+        }
         let name = entry.file_name();
         let name = name.to_string_lossy();
         let Some((n, already_staged)) = frame_number(&name) else { continue };
