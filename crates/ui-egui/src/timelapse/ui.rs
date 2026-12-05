@@ -211,6 +211,10 @@ impl Recorder {
                 {
                     crate::notices::error(app, e);
                 }
+                if !was_attached && auto_start && self.session.is_none() {
+                    // Attaching failed; do not leave the opt-in looking enabled.
+                    auto_start = false;
+                }
                 // A late attach can load a session another instance created. Apply only the
                 // opt-in the user just changed; its saved interval, tag and export settings win
                 // over the draft. A genuinely new session still takes the whole draft.
@@ -329,7 +333,7 @@ fn clock(secs: f64) -> String {
 pub fn panel(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     let t = Tokens::get(ui.ctx());
     let handle = Timelapse::handle(app);
-    let mut r = lock(&handle);
+    let r = lock(&handle);
     let mut toggle = false;
     let mut export = false;
     let mut watch = false;
@@ -430,9 +434,6 @@ pub fn panel(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
         }
     });
 
-    if settings {
-        r.workbench_open = true;
-    }
     let recording_now = r.recording;
     let video = r.last_export_video.clone();
     let folder = r.session.as_ref().map(|s| s.folder.clone());
@@ -440,6 +441,9 @@ pub fn panel(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     let ctx = ui.ctx().clone();
     // Dispatch through the one native command handler, so the panel and the shell use the same
     // action path. These ids stay denied to automation.
+    if settings {
+        let _ = crate::menus::invoke(app, &ctx, "timelapse.exportWorkbench", serde_json::json!({}));
+    }
     if toggle {
         let _ = crate::menus::invoke(app, &ctx, MENU_ID, serde_json::json!({"record": !recording_now}));
     }

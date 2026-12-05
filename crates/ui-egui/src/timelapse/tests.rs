@@ -312,6 +312,28 @@ mod unit_tests {
     }
 
     #[test]
+    fn jpeg_dimensions_handles_fill_bytes_and_large_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("large-metadata.jpg");
+        let mut bytes = vec![0xff, 0xd8];
+        // One APP segment at the maximum u16 length, then another APP segment: > 64 KB total.
+        bytes.extend_from_slice(&[0xff, 0xe1, 0xff, 0xff]);
+        bytes.extend(std::iter::repeat_n(0u8, 65533));
+        bytes.extend_from_slice(&[0xff, 0xe2, 0x00, 0x10]);
+        bytes.extend(std::iter::repeat_n(0u8, 14));
+        // Legal fill bytes before the SOF marker.
+        bytes.extend_from_slice(&[0xff, 0xff, 0xff, 0xc0]);
+        bytes.extend_from_slice(&17u16.to_be_bytes());
+        bytes.push(8);
+        bytes.extend_from_slice(&8u16.to_be_bytes());
+        bytes.extend_from_slice(&4u16.to_be_bytes());
+        bytes.push(3);
+        bytes.extend(std::iter::repeat_n(0u8, 9));
+        std::fs::write(&path, bytes).unwrap();
+        assert_eq!(jpeg_dimensions(&path), Some((4, 8)));
+    }
+
+    #[test]
     fn reopening_reconciles_stale_frame_dimensions() {
         let dir = tempfile::tempdir().unwrap();
         let doc_path = dir.path().join("reopen.png");
@@ -390,6 +412,33 @@ mod unit_tests {
     }
 
     #[test]
+    fn stop_flushes_the_debounced_revision_when_another_tab_is_active() {
+        let dir = tempfile::tempdir().unwrap();
+        let first_path = dir.path().join("debounced.png");
+        std::fs::write(&first_path, b"x").unwrap();
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        app.run("file.new", serde_json::json!({"width": 8, "height": 8})).unwrap();
+        app.session.active_mut().unwrap().path = Some(first_path.to_string_lossy().into_owned());
+        let first_doc = app.session.active().unwrap().doc.id;
+        app.run("file.new", serde_json::json!({"width": 8, "height": 8})).unwrap();
+        assert!(app.session.set_active(0));
+        app.run("layer.select", serde_json::json!({"layer": {"background": true}})).unwrap();
+        app.run("image.adjustments.invert", serde_json::json!({})).unwrap();
+        let revision = app.session.active().unwrap().revision;
+        assert!(app.session.set_active(1));
+
+        let mut attached = attached();
+        attached.doc = first_doc;
+        attached.path = first_path.to_string_lossy().into_owned();
+        attached.folder = dir.path().join("debounced_timelapse");
+        attached.state.interval_seconds = 5;
+        let mut r = Recorder { recording: true, session: Some(attached), last_observed: 0, ..Default::default() };
+        r.set_recording(&mut app, false).unwrap();
+        assert!(r.next_seq > 1, "the delayed revision is flushed from the inactive tab");
+        assert_eq!((r.last_observed, r.last_seen), (revision, revision));
+    }
+
+    #[test]
     fn an_uncommitted_cleanup_is_recovered_before_a_new_pass() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("frame_000001.jpg.deleting"), b"one").unwrap();
@@ -409,17 +458,45 @@ mod unit_tests {
     }
 
     #[test]
-    fn a_broken_cleanup_detaches_the_session() {
+    fn a_broken_cleanup_detaches_then_recovers_on_attach() {
+        let dir = tempfile::tempdir().unwrap();
+        let doc_path = dir.path().join("broken.png");
+        std::fs::write(&doc_path, b"x").unwrap();
+        let folder = dir.path().join("broken_timelapse");
+        std::fs::create_dir_all(&folder).unwrap();
+        write_jpeg(&folder.join("frame_000001.jpg.deleting"), 4, 8);
+        let text = serde_json::json!({
+            "sessionId": "x",
+            "frameCount": 0,
+            "docPath": doc_path.to_string_lossy(),
+            "frameWidth": 99,
+            "frameHeight": 99,
+        })
+        .to_string();
+        std::fs::write(folder.join("session.json"), text).unwrap();
+
         let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
-        app.run("file.new", serde_json::json!({"width": 2, "height": 2})).unwrap();
-        let doc = app.session.active().unwrap().doc.clone();
-        let mut r = Recorder { recording: true, session: Some(attached()), ..Default::default() };
-        r.enqueue_frame(1, doc, false);
+        app.run("file.new", serde_json::json!({"width": 64, "height": 64})).unwrap();
+        app.session.active_mut().unwrap().path = Some(doc_path.to_string_lossy().into_owned());
+        let mut attached = attached();
+        attached.doc = app.session.active().unwrap().doc.id;
+        attached.path = doc_path.to_string_lossy().into_owned();
+        attached.folder = folder.clone();
+        let mut r =
+            Recorder { recording: true, session: Some(attached), last_capture: Some(std::time::Instant::now()), last_hash: Some(1), ..Default::default() };
         r.detach_broken();
         assert!(r.session.is_none());
         assert!(r.session_lock.is_none());
         assert!(!r.recording);
         assert!(r.pending.is_empty());
+        assert!(r.last_capture.is_none());
+        assert!(r.last_hash.is_none());
+
+        r.attach(&app).unwrap();
+        assert!(folder.join(frame_name(1)).exists(), "attach recovers the staged frame");
+        assert!(!folder.join("frame_000001.jpg.deleting").exists());
+        let state = &r.session.as_ref().unwrap().state;
+        assert_eq!((state.frame_count, state.frame_width, state.frame_height), (1, 4, 8));
     }
 
     #[test]
@@ -530,6 +607,23 @@ mod unit_tests {
         drop(first);
         let second = SessionLock::acquire(dir.path()).unwrap();
         drop(second);
+    }
+
+    #[test]
+    fn an_ownerless_folder_with_staged_frames_is_not_adopted() {
+        let dir = tempfile::tempdir().unwrap();
+        let doc_path = dir.path().join("staged.png");
+        std::fs::write(&doc_path, b"x").unwrap();
+        let populated = dir.path().join("staged_timelapse");
+        std::fs::create_dir_all(&populated).unwrap();
+        std::fs::write(populated.join("frame_000001.jpg.deleting"), b"staged").unwrap();
+        assert!(folder_has_frames(&populated), "a staged frame still marks the folder as populated");
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        app.run("file.new", serde_json::json!({"width": 8, "height": 8})).unwrap();
+        app.session.active_mut().unwrap().path = Some(doc_path.to_string_lossy().into_owned());
+        let mut r = Recorder::default();
+        r.attach(&app).unwrap();
+        assert_ne!(r.session.as_ref().unwrap().folder, populated, "staged frames belong to another recording");
     }
 
     #[test]

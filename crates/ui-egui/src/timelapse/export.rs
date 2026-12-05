@@ -142,7 +142,8 @@ pub(super) fn run_ffmpeg(folder: &Path, args: &[String]) -> Result<(), String> {
         Ok(())
     } else {
         let err = String::from_utf8_lossy(&out.stderr);
-        Err(crate::i18n::fmt(tl!("ffmpeg failed: {output}"), &[("output", err.lines().last().unwrap_or(tl!("no output")).trim())]))
+        let output = err.lines().rev().find(|line| !line.trim().is_empty()).unwrap_or(tl!("no output")).trim();
+        Err(crate::i18n::fmt(tl!("ffmpeg failed: {output}"), &[("output", output)]))
     }
 }
 

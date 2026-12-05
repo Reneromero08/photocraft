@@ -22,7 +22,6 @@
 //! The recorder lives in [`crate::state::UiState::timelapse`]; everything else is in this module.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -52,8 +51,8 @@ use export::{ExportOptions, clip_seconds, effective_target, ffmpeg_jobs, primary
 use session::{
     Attached, CleanError, SessionFile, SessionLock, alternate_folder, clean_frames, clear_spool, default_hold_seconds, default_length_mode,
     default_output_mode, default_playback_fps, default_preview_seconds, default_quality, default_resolution, default_tag, default_target_seconds,
-    folder_owned_by, folder_owned_by_other, frame_name, frames_bytes, frames_contiguous, highest_frame, jpeg_dimensions, recover_staged_frames, session_folder,
-    suffixed_folder, write_session,
+    folder_owned_by, folder_owned_by_other, frame_name, frame_number, frames_bytes, frames_contiguous, highest_frame, jpeg_dimensions, recover_staged_frames,
+    session_folder, suffixed_folder, write_session,
 };
 use ui::WorkbenchSettings;
 pub use ui::{overlay_windows, panel};
@@ -244,6 +243,8 @@ impl Recorder {
         self.stop_recording();
         self.session = None;
         self.session_lock = None;
+        self.last_capture = None;
+        self.last_hash = None;
         self.clear_pending();
     }
 
@@ -572,13 +573,16 @@ impl Recorder {
                 }
             }
             // Flush a revision still waiting in the debounce so Stop ends on the final artwork.
-            if let (Some(s), Some(st)) = (self.session.as_ref(), app.session.active())
-                && s.doc == st.doc.id
-                && st.path.as_deref() == Some(s.path.as_str())
-                && st.revision != self.last_observed
+            // Find the attached document even when another tab is active.
+            let attached = self.session.as_ref().map(|s| (s.doc, s.path.clone()));
+            if let Some((doc, path)) = attached
+                && let Some(st) = app.session.documents().iter().find(|d| d.doc.id == doc)
+                && st.path.as_deref() == Some(path.as_str())
+                && st.revision > self.last_observed
             {
                 self.enqueue_frame(st.revision, st.doc.clone(), false);
                 self.last_observed = st.revision;
+                self.last_seen = st.revision;
             }
             app.session.set_pixel_commits_enabled(false);
             self.stop_recording();
@@ -805,9 +809,15 @@ fn folder_has_frames(folder: &Path) -> bool {
         Ok(entries) => {
             for entry in entries {
                 let Ok(entry) = entry else { return true };
+                match entry.file_type() {
+                    Ok(kind) if kind.is_dir() => continue,
+                    Ok(_) => {}
+                    Err(_) => return true,
+                }
                 let name = entry.file_name();
-                let name = name.to_string_lossy();
-                if name.starts_with("frame_") && name.ends_with(".jpg") {
+                let Some(name) = name.to_str() else { continue };
+                // Live, partial and staged frame files all belong to some recording.
+                if frame_number(name).is_some() {
                     return true;
                 }
             }
@@ -970,6 +980,9 @@ pub fn tick(app: &mut PhotocraftApp, ctx: &egui::Context) {
     r.tick(app, ctx);
     // Read completion once: the same observation decides finalization and detachment.
     let export_done = r.export.as_ref().is_none_or(|e| lock_status(e).1);
+    // `finish_export` can detach a broken session; remember what was attached so a stale
+    // document's export state is still cleared even after that session is gone.
+    let before_finish = r.session.as_ref().map(|s| (s.doc, s.path.clone()));
     // Finish an export before any document-switch detach can drop its cleanup/open state.
     r.finish_export(app);
     let active = app.session.active();
@@ -984,7 +997,8 @@ pub fn tick(app: &mut PhotocraftApp, ctx: &egui::Context) {
         r.reset_draft();
     }
     // A frame worker may still be writing to the old document's folder; defer the switch.
-    let stale = r.session.as_ref().is_some_and(|s| Some(s.doc) != active_id || s.path.as_str() != active_path.as_deref().unwrap_or_default());
+    let stale = before_finish.as_ref().is_some_and(|(doc, path)| Some(*doc) != active_id || path.as_str() != active_path.as_deref().unwrap_or_default())
+        || r.session.as_ref().is_some_and(|s| Some(s.doc) != active_id || s.path.as_str() != active_path.as_deref().unwrap_or_default());
     if stale && r.recording {
         let attached = r.session.as_ref().map(|s| (s.doc, s.path.clone()));
         if let Some((doc, path)) = attached {
@@ -994,6 +1008,8 @@ pub fn tick(app: &mut PhotocraftApp, ctx: &egui::Context) {
             {
                 r.enqueue_frame(st.revision, st.doc.clone(), false);
                 r.last_observed = st.revision;
+                r.last_seen = st.revision;
+                r.last_capture = None;
             }
             r.stop_recording();
         }

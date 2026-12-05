@@ -1,4 +1,6 @@
-use super::*;
+use std::io::{Read, Seek, SeekFrom};
+
+use super::{Deserialize, DocId, Path, PathBuf, Serialize, SystemTime, UNIX_EPOCH, Value};
 
 /// One writer per session folder. The OS holds an exclusive lock on the file and releases it
 /// when this handle drops or the process exits/crashes; the file itself may remain.
@@ -413,35 +415,48 @@ pub(super) fn frames_bytes(folder: &Path) -> u64 {
 /// The pixel size in a JPEG's start-of-frame marker, for sessions whose metadata lost it.
 pub(super) fn jpeg_dimensions(path: &Path) -> Option<(u32, u32)> {
     let mut file = std::fs::File::open(path).ok()?;
-    let mut buffer = vec![0u8; 64 * 1024];
-    let n = file.read(&mut buffer).ok()?;
-    let bytes = &buffer[..n];
-    if bytes.get(0..2)? != [0xff, 0xd8] {
+    let mut soi = [0u8; 2];
+    file.read_exact(&mut soi).ok()?;
+    if soi != [0xff, 0xd8] {
         return None;
     }
-    let mut i = 2;
-    while i + 4 <= bytes.len() {
-        if bytes[i] != 0xff {
-            i += 1;
-            continue;
-        }
-        let marker = bytes[i + 1];
-        i += 2;
-        if marker == 0xd8 || marker == 0xd9 || marker == 0x01 || (0xd0..=0xd7).contains(&marker) {
-            continue;
-        }
-        let len = usize::from(u16::from_be_bytes([bytes[i], bytes[i + 1]]));
-        if len < 2 || i + len > bytes.len() {
+    loop {
+        let mut byte = [0u8; 1];
+        file.read_exact(&mut byte).ok()?;
+        if byte[0] != 0xff {
             return None;
         }
-        if matches!(marker, 0xc0..=0xc3 | 0xc5..=0xc7 | 0xc9..=0xcb | 0xcd..=0xcf) && len >= 7 {
-            let h = u32::from(u16::from_be_bytes([bytes[i + 3], bytes[i + 4]]));
-            let w = u32::from(u16::from_be_bytes([bytes[i + 5], bytes[i + 6]]));
-            return Some((w, h));
+        // Legal JPEG streams may pad a marker with any number of 0xFF fill bytes.
+        while byte[0] == 0xff {
+            file.read_exact(&mut byte).ok()?;
         }
-        i += len;
+        let marker = byte[0];
+        match marker {
+            // Entropy data starts at SOS; there is no size marker after it.
+            0xd9 | 0xda => return None,
+            // Standalone markers carry no length.
+            0xd8 | 0x01 | 0xd0..=0xd7 => continue,
+            _ => {}
+        }
+        let mut length = [0u8; 2];
+        file.read_exact(&mut length).ok()?;
+        let len = u16::from_be_bytes(length);
+        if len < 2 {
+            return None;
+        }
+        if matches!(marker, 0xc0..=0xc3 | 0xc5..=0xc7 | 0xc9..=0xcb | 0xcd..=0xcf) {
+            if len < 7 {
+                return None;
+            }
+            // Precision, height, width; the component table follows.
+            let mut sof = [0u8; 5];
+            file.read_exact(&mut sof).ok()?;
+            let h = u16::from_be_bytes([sof[1], sof[2]]);
+            let w = u16::from_be_bytes([sof[3], sof[4]]);
+            return (w != 0 && h != 0).then_some((u32::from(w), u32::from(h)));
+        }
+        file.seek(SeekFrom::Current(i64::from(len) - 2)).ok()?;
     }
-    None
 }
 
 /// Replace `session.json` without ever leaving a half-written file after a crash.
