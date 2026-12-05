@@ -50,10 +50,10 @@ mod ui;
 use encode::{EncodedFrame, QueuedFrame};
 use export::{ExportOptions, clip_seconds, effective_target, ffmpeg_jobs, primary_video, run_ffmpeg, video_size};
 use session::{
-    Attached, SessionFile, SessionLock, alternate_folder, clean_frames, clear_spool, default_hold_seconds, default_length_mode, default_output_mode,
-    default_playback_fps, default_preview_seconds, default_quality, default_resolution, default_tag, default_target_seconds, folder_owned_by,
-    folder_owned_by_other, frame_name, frames_bytes, frames_contiguous, highest_frame, jpeg_dimensions, recover_staged_frames, session_folder, suffixed_folder,
-    write_session,
+    Attached, CleanError, SessionFile, SessionLock, alternate_folder, clean_frames, clear_spool, default_hold_seconds, default_length_mode,
+    default_output_mode, default_playback_fps, default_preview_seconds, default_quality, default_resolution, default_tag, default_target_seconds,
+    folder_owned_by, folder_owned_by_other, frame_name, frames_bytes, frames_contiguous, highest_frame, jpeg_dimensions, recover_staged_frames, session_folder,
+    suffixed_folder, write_session,
 };
 use ui::WorkbenchSettings;
 pub use ui::{overlay_windows, panel};
@@ -239,6 +239,14 @@ impl Recorder {
         self.last_snapshot = None;
     }
 
+    /// Drop a half-staged attachment so the next Start/Export runs `attach` and recovers.
+    fn detach_broken(&mut self) {
+        self.stop_recording();
+        self.session = None;
+        self.session_lock = None;
+        self.clear_pending();
+    }
+
     fn reset_draft(&mut self) {
         self.interval_edit = 0;
         self.tag_edit = default_tag();
@@ -316,7 +324,11 @@ impl Recorder {
                             }
                         }
                     }
-                    Err(e) => crate::notices::error(app, e),
+                    Err(CleanError::Failed(e)) => crate::notices::error(app, e),
+                    Err(CleanError::RollbackFailed(e)) => {
+                        self.detach_broken();
+                        crate::notices::error(app, e);
+                    }
                 }
             }
         }
@@ -329,7 +341,14 @@ impl Recorder {
             return Err(tl!("Wait for the current capture or export to finish before cleaning.").to_string());
         }
         let folder = self.session.as_ref().map(|s| s.folder.clone()).ok_or_else(|| tl!("No session to clean.").to_string())?;
-        let failed = clean_frames(&folder, None)?;
+        let failed = match clean_frames(&folder, None) {
+            Ok(failed) => failed,
+            Err(CleanError::Failed(e)) => return Err(e),
+            Err(CleanError::RollbackFailed(e)) => {
+                self.detach_broken();
+                return Err(e);
+            }
+        };
         clear_spool(&folder);
         self.clear_pending();
         if let Some(s) = &mut self.session {
@@ -450,6 +469,15 @@ impl Recorder {
             return Err(tl!("The frame files are not contiguous; move the session folder aside before recording again.").to_string());
         }
         state.frame_count = highest;
+        // Older sessions may carry a size from another document or another recording. The
+        // first saved JPEG is the authoritative canvas; an empty session has no canvas yet.
+        if highest == 0 {
+            state.frame_width = 0;
+            state.frame_height = 0;
+        } else if let Some((w, h)) = jpeg_dimensions(&folder.join(frame_name(1))) {
+            state.frame_width = w;
+            state.frame_height = h;
+        }
         let resumed = state.frame_count;
         // Persist before installing the attachment, so a failed write leaves no half-loaded session.
         let text = serde_json::to_string_pretty(&state).map_err(|e| e.to_string())?;
@@ -531,17 +559,15 @@ impl Recorder {
             log::info!("{}", tl!("Recording started."));
         } else {
             // Commit-time notifications first, so Stop cannot put the final state ahead of them.
-            let drain = self
-                .session
-                .as_ref()
-                .zip(app.session.active())
-                .is_some_and(|(s, st)| s.state.interval_seconds == 0 && s.doc == st.doc.id && st.path.as_deref() == Some(s.path.as_str()));
-            let doc = self.session.as_ref().map(|s| s.doc);
-            if drain && let Some(doc) = doc {
+            // Drain the attached document even when another tab is active: disabling the
+            // observer below clears the queue regardless.
+            let doc = self.session.as_ref().filter(|s| s.state.interval_seconds == 0).map(|s| s.doc);
+            if let Some(doc) = doc {
                 for commit in app.session.take_pixel_commits() {
                     if commit.doc == doc && commit.revision > self.last_observed {
                         self.enqueue_frame(commit.revision, commit.document, false);
                         self.last_observed = commit.revision;
+                        self.last_seen = commit.revision;
                     }
                 }
             }
@@ -710,7 +736,7 @@ impl Recorder {
         let outputs = match output_mode.as_str() {
             "sped" => sped_name.clone(),
             "full" => "full_timelapse.mp4".to_string(),
-            _ => format!("full_timelapse.mp4 and {sped_name}"),
+            _ => crate::i18n::fmt(tl!("full_timelapse.mp4 and {sped}"), &[("sped", &sped_name)]),
         };
         let primary = primary_video(&output_mode, &sped_name);
         let thread_folder = export_folder.clone();
@@ -753,6 +779,7 @@ impl Recorder {
                 self.export = Some(status);
             }
             Err(e) => {
+                let _ = std::fs::remove_dir(&export_folder);
                 let msg = crate::i18n::fmt(tl!("Could not start the export: {error}"), &[("error", &e.to_string())]);
                 return Err(msg);
             }

@@ -312,6 +312,117 @@ mod unit_tests {
     }
 
     #[test]
+    fn reopening_reconciles_stale_frame_dimensions() {
+        let dir = tempfile::tempdir().unwrap();
+        let doc_path = dir.path().join("reopen.png");
+        std::fs::write(&doc_path, b"x").unwrap();
+        let folder = dir.path().join("reopen_timelapse");
+        std::fs::create_dir_all(&folder).unwrap();
+        write_jpeg(&folder.join(frame_name(1)), 4, 8);
+        let text = serde_json::json!({
+            "sessionId": "x",
+            "frameCount": 1,
+            "docPath": doc_path.to_string_lossy(),
+            "frameWidth": 99,
+            "frameHeight": 99,
+        })
+        .to_string();
+        std::fs::write(folder.join("session.json"), text).unwrap();
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        app.run("file.new", serde_json::json!({"width": 64, "height": 64})).unwrap();
+        app.session.active_mut().unwrap().path = Some(doc_path.to_string_lossy().into_owned());
+        let mut r = Recorder::default();
+        r.attach(&app).unwrap();
+        let state = &r.session.as_ref().unwrap().state;
+        assert_eq!((state.frame_count, state.frame_width, state.frame_height), (1, 4, 8));
+    }
+
+    #[test]
+    fn reopening_zero_frames_clears_stale_dimensions() {
+        let dir = tempfile::tempdir().unwrap();
+        let doc_path = dir.path().join("empty.png");
+        std::fs::write(&doc_path, b"x").unwrap();
+        let folder = dir.path().join("empty_timelapse");
+        std::fs::create_dir_all(&folder).unwrap();
+        let text = serde_json::json!({
+            "sessionId": "x",
+            "frameCount": 0,
+            "docPath": doc_path.to_string_lossy(),
+            "frameWidth": 99,
+            "frameHeight": 99,
+        })
+        .to_string();
+        std::fs::write(folder.join("session.json"), text).unwrap();
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        app.run("file.new", serde_json::json!({"width": 64, "height": 64})).unwrap();
+        app.session.active_mut().unwrap().path = Some(doc_path.to_string_lossy().into_owned());
+        let mut r = Recorder::default();
+        r.attach(&app).unwrap();
+        let state = &r.session.as_ref().unwrap().state;
+        assert_eq!((state.frame_count, state.frame_width, state.frame_height), (0, 0, 0));
+    }
+
+    #[test]
+    fn stop_drains_the_attached_document_when_another_tab_is_active() {
+        let dir = tempfile::tempdir().unwrap();
+        let first_path = dir.path().join("first.png");
+        std::fs::write(&first_path, b"x").unwrap();
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        app.run("file.new", serde_json::json!({"width": 8, "height": 8})).unwrap();
+        app.session.active_mut().unwrap().path = Some(first_path.to_string_lossy().into_owned());
+        let first_doc = app.session.active().unwrap().doc.id;
+        app.run("file.new", serde_json::json!({"width": 8, "height": 8})).unwrap();
+        assert!(app.session.set_active(0));
+        app.run("layer.select", serde_json::json!({"layer": {"background": true}})).unwrap();
+        app.session.set_pixel_commits_enabled(true);
+        app.run("image.adjustments.invert", serde_json::json!({})).unwrap();
+        let revision = app.session.active().unwrap().revision;
+        assert!(app.session.set_active(1));
+
+        let mut attached = attached();
+        attached.doc = first_doc;
+        attached.path = first_path.to_string_lossy().into_owned();
+        attached.folder = dir.path().join("first_timelapse");
+        let mut r = Recorder { recording: true, session: Some(attached), last_observed: 0, ..Default::default() };
+        r.set_recording(&mut app, false).unwrap();
+        assert!(r.next_seq > 1, "the first document's commit is drained while another tab is active");
+        assert_eq!((r.last_observed, r.last_seen), (revision, revision));
+    }
+
+    #[test]
+    fn an_uncommitted_cleanup_is_recovered_before_a_new_pass() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("frame_000001.jpg.deleting"), b"one").unwrap();
+        clean_frames(dir.path(), Some(0)).unwrap();
+        assert!(dir.path().join("frame_000001.jpg").exists(), "an unfiled cleanup must restore its frame first");
+        assert!(!dir.path().join("frame_000001.jpg.deleting").exists());
+    }
+
+    #[test]
+    fn a_completed_cleanup_quarantines_staged_frames_before_a_new_pass() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(cleanup_marker(dir.path()), b"").unwrap();
+        std::fs::write(dir.path().join("frame_000002.jpg.deleting"), b"two").unwrap();
+        clean_frames(dir.path(), Some(0)).unwrap();
+        assert!(!dir.path().join("frame_000002.jpg").exists(), "a completed cleanup's frame is not restored");
+        assert!(!dir.path().join("frame_000002.jpg.deleting").exists());
+    }
+
+    #[test]
+    fn a_broken_cleanup_detaches_the_session() {
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        app.run("file.new", serde_json::json!({"width": 2, "height": 2})).unwrap();
+        let doc = app.session.active().unwrap().doc.clone();
+        let mut r = Recorder { recording: true, session: Some(attached()), ..Default::default() };
+        r.enqueue_frame(1, doc, false);
+        r.detach_broken();
+        assert!(r.session.is_none());
+        assert!(r.session_lock.is_none());
+        assert!(!r.recording);
+        assert!(r.pending.is_empty());
+    }
+
+    #[test]
     fn export_folders_are_reserved_exclusively() {
         let dir = tempfile::tempdir().unwrap();
         let exports = dir.path().join("exports");
@@ -561,6 +672,17 @@ mod unit_tests {
         }
         r.commit_ready(&mut app);
         assert_eq!(r.session.as_ref().unwrap().state.frame_count, 2, "the duplicate is skipped, the forced frame is kept");
+    }
+
+    fn write_jpeg(path: &std::path::Path, width: u32, height: u32) {
+        let doc = photocraft_doc::Document::new(
+            "jpeg",
+            photocraft_geom::Size::new(width, height),
+            photocraft_color::ColorMode::Rgb,
+            photocraft_color::SampleType::U8,
+        );
+        let bytes = photocraft_io::export(&doc, "jpg", &Default::default()).unwrap().bytes;
+        std::fs::write(path, bytes).unwrap();
     }
 
     fn attached() -> Attached {

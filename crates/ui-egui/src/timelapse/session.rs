@@ -203,7 +203,8 @@ pub(super) fn highest_frame(folder: &Path) -> Result<u32, String> {
     let mut highest = 0;
     for entry in std::fs::read_dir(folder).map_err(|e| e.to_string())? {
         let entry = entry.map_err(|e| e.to_string())?;
-        if !entry.file_type().is_ok_and(|kind| kind.is_file()) {
+        let kind = entry.file_type().map_err(|e| e.to_string())?;
+        if !kind.is_file() {
             continue;
         }
         let name = entry.file_name();
@@ -250,7 +251,7 @@ pub(super) fn quarantine_staged_frames(folder: &Path) -> Result<(), String> {
     }
     std::fs::create_dir_all(&trash).map_err(|e| e.to_string())?;
     for path in staged {
-        let name = path.file_name().ok_or_else(|| "staged frame has no name".to_string())?;
+        let name = path.file_name().ok_or_else(|| tl!("staged frame has no name").to_string())?;
         let mut dest = trash.join(name);
         let mut suffix = 1;
         // Never overwrite a file already in trash/: the two names can come from different
@@ -291,8 +292,13 @@ fn clean_trash(folder: &Path) -> Result<u32, String> {
             continue;
         };
         let path = entry.path();
-        if !path.is_file() {
-            continue;
+        match entry.file_type() {
+            Ok(kind) if kind.is_file() => {}
+            Ok(_) => continue,
+            Err(_) => {
+                failed += 1;
+                continue;
+            }
         }
         let name = entry.file_name();
         if !name.to_str().is_some_and(is_staged_trash_name) {
@@ -315,7 +321,8 @@ pub(super) fn recover_staged_frames(folder: &Path) -> Result<(), String> {
     let mut staged = Vec::new();
     for entry in std::fs::read_dir(folder).map_err(|e| e.to_string())? {
         let entry = entry.map_err(|e| e.to_string())?;
-        if !entry.file_type().is_ok_and(|kind| kind.is_file()) {
+        let kind = entry.file_type().map_err(|e| e.to_string())?;
+        if !kind.is_file() {
             continue;
         }
         let name = entry.file_name();
@@ -442,17 +449,35 @@ pub(super) fn write_session(file: &Path, text: &str) -> Result<(), String> {
     photocraft_format::atomic_write(file, text.as_bytes()).map_err(|e| e.to_string())
 }
 
+/// Why a cleanup stopped. `RollbackFailed` means some frames stay staged and the attachment is
+/// no longer writable; callers detach so the next attach can recover and re-check the sequence.
+#[derive(Debug)]
+pub(super) enum CleanError {
+    Failed(String),
+    RollbackFailed(String),
+}
+
+impl From<String> for CleanError {
+    fn from(error: String) -> Self {
+        Self::Failed(error)
+    }
+}
+
 /// Deletes captured frames only. `session.json` stays: it carries the document's settings and is
 /// rewritten by the caller with the frame count that matches the frames left on disk.
-pub(super) fn clean_frames(folder: &Path, up_to: Option<u32>) -> Result<u32, String> {
-    // Leftovers from an earlier cleanup must leave the active names before this one stages its
-    // own, so a crash during staging cannot make recovery restore them.
-    quarantine_staged_frames(folder)?;
+pub(super) fn clean_frames(folder: &Path, up_to: Option<u32>) -> Result<u32, CleanError> {
+    // A finished cleanup's leftovers may be quarantined; an interrupted one must be recovered
+    // before this pass stages anything, or its uncommitted frames would be moved to trash/.
     let marker = cleanup_marker(folder);
+    if marker.is_file() {
+        quarantine_staged_frames(folder)?;
+    } else {
+        recover_staged_frames(folder)?;
+    }
     match std::fs::remove_file(&marker) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e.to_string()),
+        Err(e) => return Err(e.to_string().into()),
     }
     // Finish enumerating before staging anything: a directory error must not leave a half-staged
     // sequence behind. Stage every target before deleting any, so a rename failure can roll back.
@@ -487,7 +512,11 @@ pub(super) fn clean_frames(folder: &Path, up_to: Option<u32>) -> Result<u32, Str
                     rollback_failed = true;
                 }
             }
-            return Err(if rollback_failed { format!("{e}; rolling back the staged frames also failed") } else { e.to_string() });
+            return Err(if rollback_failed {
+                CleanError::RollbackFailed(crate::i18n::fmt(tl!("{error}; rolling back the staged frames also failed"), &[("error", &e.to_string())]))
+            } else {
+                CleanError::Failed(e.to_string())
+            });
         }
         staged.push((path, staged_path));
     }
@@ -501,7 +530,11 @@ pub(super) fn clean_frames(folder: &Path, up_to: Option<u32>) -> Result<u32, Str
                 rollback_failed = true;
             }
         }
-        return Err(if rollback_failed { format!("{e}; rolling back the staged frames also failed") } else { e.to_string() });
+        return Err(if rollback_failed {
+            CleanError::RollbackFailed(crate::i18n::fmt(tl!("{error}; rolling back the staged frames also failed"), &[("error", &e.to_string())]))
+        } else {
+            CleanError::Failed(e.to_string())
+        });
     }
     // The original names are gone once every rename succeeded; a delete failure only leaves a
     // stray `.deleting` file, not a hole in the sequence. Later runs reclaim those files.

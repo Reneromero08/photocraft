@@ -101,7 +101,13 @@ impl Recorder {
             let empty = session.state.frame_count == 0;
             if !empty && known != (0, 0) && known != encoded.size {
                 let _ = std::fs::remove_file(&encoded.path);
-                crate::notices::error(app, tl!("The document size changed; start a new timelapse session to record it.").to_string());
+                crate::notices::error(
+                    app,
+                    tl!(
+                        "The document size changed. Export or move the session folder, or clean frames in Timelapse Settings, before recording at the new size."
+                    )
+                    .to_string(),
+                );
                 self.stop_recording();
                 self.clear_pending();
                 return;
@@ -109,7 +115,11 @@ impl Recorder {
             if empty || known == (0, 0) {
                 if !empty && jpeg_dimensions(&session.folder.join(frame_name(1))) != Some(encoded.size) {
                     let _ = std::fs::remove_file(&encoded.path);
-                    crate::notices::error(app, tl!("This session's frames do not match the document size; start a new timelapse session.").to_string());
+                    crate::notices::error(
+                        app,
+                        tl!("This session's frames do not match the document size. Export or move the session folder, or clean frames in Timelapse Settings, before recording at the new size.")
+                            .to_string(),
+                    );
                     self.stop_recording();
                     self.clear_pending();
                     return;
