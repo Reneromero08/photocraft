@@ -58,6 +58,7 @@ impl Recorder {
             let attached_active =
                 self.session.as_ref().is_none_or(|s| app.session.active().is_some_and(|st| st.doc.id == s.doc && Some(s.path.as_str()) == st.path.as_deref()));
             let can_opt_in = app.session.active().and_then(|st| st.path.as_deref()).is_some_and(|path| Path::new(path).is_absolute());
+            let pending_work = self.has_pending_work();
             Window::new(tl!("Timelapse Settings")).open(&mut self.workbench_open).resizable(false).default_width(340.0).show(ctx, |ui| {
                 if !ui.ctx().egui_wants_keyboard_input() && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
                     close = true;
@@ -194,7 +195,7 @@ impl Recorder {
                     }
                 });
                 ui.separator();
-                let can_clean = has_session && self.encoding == 0 && self.ready.is_empty() && !self.export.as_ref().is_some_and(|e| !lock_status(e).1);
+                let can_clean = has_session && !pending_work && !self.export.as_ref().is_some_and(|e| !lock_status(e).1);
                 ui.add_enabled_ui(can_clean, |ui| {
                     if ui.button(tl!("Clean frames now")).on_hover_text(tl!("Delete captured frames now, keeping any exported videos.")).clicked() {
                         clean_now = true;
@@ -214,6 +215,31 @@ impl Recorder {
                 // opt-in the user just changed; its saved interval, tag and export settings win
                 // over the draft. A genuinely new session still takes the whole draft.
                 let late_existing = !was_attached && self.session.as_ref().is_some_and(|s| !s.fresh);
+                if late_existing {
+                    let differs = self.session.as_ref().is_some_and(|s| {
+                        s.state.interval_seconds != interval.min(3600)
+                            || s.state.reference_tag != tag.trim()
+                            || s.state.export_resolution != resolution
+                            || s.state.length_mode != length_mode
+                            || (s.state.target_seconds - target.max(0.1)).abs() > f32::EPSILON
+                            || s.state.playback_fps != fps.max(1)
+                            || (s.state.hold_seconds - hold.max(0.0)).abs() > f32::EPSILON
+                            || (s.state.preview_seconds - preview.max(0.0)).abs() > f32::EPSILON
+                            || s.state.quality != quality
+                            || s.state.auto_clean != clean
+                            || s.state.open_after_export != open_after
+                            || s.state.output_mode != output_mode
+                    });
+                    if differs {
+                        crate::notices::post(
+                            app,
+                            tl!("Timelapse"),
+                            vec![tl!("Loaded the existing session's saved settings; your unsaved settings were not applied.").to_string()],
+                            crate::notices::Tone::Warn,
+                            None,
+                        );
+                    }
+                }
                 self.draft_owner = app.session.active().map(|st| (st.doc.id, st.path.clone()));
                 if !late_existing {
                     self.interval_edit = interval.min(3600);

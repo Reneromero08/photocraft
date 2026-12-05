@@ -50,9 +50,10 @@ mod ui;
 use encode::{EncodedFrame, QueuedFrame};
 use export::{ExportOptions, clip_seconds, effective_target, ffmpeg_jobs, primary_video, run_ffmpeg, video_size};
 use session::{
-    Attached, SessionFile, alternate_folder, clean_frames, clear_spool, default_hold_seconds, default_length_mode, default_output_mode, default_playback_fps,
-    default_preview_seconds, default_quality, default_resolution, default_tag, default_target_seconds, folder_owned_by, folder_owned_by_other, frame_name,
-    frames_bytes, frames_contiguous, highest_frame, jpeg_dimensions, recover_staged_frames, session_folder, suffixed_folder, write_session,
+    Attached, SessionFile, SessionLock, alternate_folder, clean_frames, clear_spool, default_hold_seconds, default_length_mode, default_output_mode,
+    default_playback_fps, default_preview_seconds, default_quality, default_resolution, default_tag, default_target_seconds, folder_owned_by,
+    folder_owned_by_other, frame_name, frames_bytes, frames_contiguous, highest_frame, jpeg_dimensions, recover_staged_frames, session_folder, suffixed_folder,
+    write_session,
 };
 use ui::WorkbenchSettings;
 pub use ui::{overlay_windows, panel};
@@ -85,6 +86,8 @@ struct Recorder {
     recording: bool,
     auto_start_setting: bool,
     session: Option<Attached>,
+    /// Exclusive writer lock for the attached session folder.
+    session_lock: Option<SessionLock>,
     /// Last revision submitted for capture (advanced only when a frame succeeds).
     last_revision: u64,
     /// Last revision enqueued for capture.
@@ -145,6 +148,7 @@ impl Default for Recorder {
             recording: false,
             auto_start_setting: false,
             session: None,
+            session_lock: None,
             last_revision: 0,
             last_observed: 0,
             last_seen: 0,
@@ -321,7 +325,7 @@ impl Recorder {
     /// Delete captured frames and reset the session so the next recording starts at frame 1.
     /// The session stays attached, so the folder button keeps working and `session.json` is rewritten.
     fn clear_frames(&mut self) -> Result<u32, String> {
-        if self.encoding > 0 || !self.ready.is_empty() || self.export.as_ref().is_some_and(|e| !lock_status(e).1) {
+        if self.has_pending_work() || self.export.as_ref().is_some_and(|e| !lock_status(e).1) {
             return Err(tl!("Wait for the current capture or export to finish before cleaning.").to_string());
         }
         let folder = self.session.as_ref().map(|s| s.folder.clone()).ok_or_else(|| tl!("No session to clean.").to_string())?;
@@ -384,6 +388,9 @@ impl Recorder {
         std::fs::create_dir_all(&folder).map_err(|e| {
             crate::i18n::fmt(tl!("Could not create {folder}: {error}"), &[("folder", &folder.display().to_string()), ("error", &e.to_string())])
         })?;
+        // Re-attaching the same folder for a new document id must reuse its own lock, not fight it.
+        let lock =
+            if self.session.as_ref().is_some_and(|s| s.folder == folder) && self.session_lock.is_some() { None } else { Some(SessionLock::acquire(&folder)?) };
         clear_spool(&folder);
         let file = folder.join("session.json");
         let (mut state, fresh) = match std::fs::read_to_string(&file) {
@@ -447,6 +454,9 @@ impl Recorder {
         self.seed_workbench(&state);
         let bytes = frames_bytes(&folder);
         self.session = Some(Attached { doc: st.doc.id, path: path.to_string(), name, folder, state, bytes, fresh });
+        if let Some(lock) = lock {
+            self.session_lock = Some(lock);
+        }
         self.last_revision = st.revision;
         self.last_observed = st.revision;
         self.last_seen = st.revision;
@@ -759,11 +769,17 @@ fn session_candidates(path: &Path) -> Vec<PathBuf> {
 /// populated, so a new recording cannot claim a folder it cannot inspect.
 fn folder_has_frames(folder: &Path) -> bool {
     match std::fs::read_dir(folder) {
-        Ok(entries) => entries.filter_map(Result::ok).any(|entry| {
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            name.starts_with("frame_") && name.ends_with(".jpg")
-        }),
+        Ok(entries) => {
+            for entry in entries {
+                let Ok(entry) = entry else { return true };
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                if name.starts_with("frame_") && name.ends_with(".jpg") {
+                    return true;
+                }
+            }
+            false
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
         Err(_) => true,
     }
@@ -852,9 +868,24 @@ pub fn menu(app: &mut PhotocraftApp, id: &str, params: &Value) -> Option<Result<
             crate::notices::error(app, e.clone());
             return Some(Err(e));
         }
-        if let Some(st) = app.session.active() {
-            r.enqueue_frame(st.revision, st.doc.clone(), true);
-            r.last_observed = st.revision;
+        if let Some((doc, revision, snapshot)) = app.session.active().map(|st| (st.doc.id, st.revision, st.doc.clone())) {
+            // Capture Frame Now runs before the recorder tick. Drain only earlier revisions:
+            // the current one is the forced frame below, and enqueuing it twice would write a
+            // duplicate because a forced frame bypasses hash deduplication.
+            if r.recording {
+                for commit in app.session.take_pixel_commits() {
+                    if commit.doc == doc && commit.revision > r.last_observed && commit.revision < revision {
+                        r.enqueue_frame(commit.revision, commit.document, false);
+                        r.last_observed = commit.revision;
+                        r.last_seen = commit.revision;
+                    }
+                }
+            } else {
+                app.session.take_pixel_commits();
+            }
+            r.enqueue_frame(revision, snapshot, true);
+            r.last_observed = revision;
+            r.last_seen = revision;
         }
     } else if params.get("export").and_then(Value::as_bool) == Some(true) {
         r.finish_export(app);
@@ -938,6 +969,7 @@ pub fn tick(app: &mut PhotocraftApp, ctx: &egui::Context) {
     if stale && !switching {
         r.stop_recording();
         r.session = None;
+        r.session_lock = None;
         r.last_capture = None;
         r.last_hash = None;
         r.clear_pending();

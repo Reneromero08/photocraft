@@ -1,6 +1,6 @@
 use super::*;
 use crate::timelapse::encode::{encode_frame, frame_document, hide_references, shrunk};
-use crate::timelapse::session::{clean_frames, cleanup_marker, clear_spool, quarantine_staged_frames, recover_staged_frames};
+use crate::timelapse::session::{SessionLock, clean_frames, cleanup_marker, clear_spool, quarantine_staged_frames, recover_staged_frames};
 
 #[cfg(test)]
 mod ui_tests {
@@ -309,6 +309,7 @@ mod unit_tests {
             ExportOptions { frames: 900, width: 1920, height: 1080, playback_fps: 24, target_seconds: 30.0, hold_seconds: 0.0, preview_seconds: 0.0, crf: 23 };
         let jobs = ffmpeg_jobs(opts, Path::new("."), "both");
         assert_eq!(jobs[1].1[jobs[1].1.iter().position(|a| a == "-framerate").unwrap() + 1], "30.000");
+        assert!(jobs[0].1.contains(&"-xerror".to_string()), "decode errors must fail the export before cleanup");
         assert!(jobs[0].1.contains(&"24".to_string()));
         let pattern = jobs[0].1.iter().position(|a| a == "frame_%06d.jpg").unwrap();
         assert_eq!((jobs[0].1[pattern - 3].as_str(), jobs[0].1[pattern - 2].as_str()), ("-start_number", "1"));
@@ -375,13 +376,54 @@ mod unit_tests {
     }
 
     #[test]
-    fn recovery_does_not_treat_a_partial_jpeg_as_live() {
+    fn completed_cleanup_ignores_a_partial_jpeg_as_a_sequence() {
         let dir = tempfile::tempdir().unwrap();
+        std::fs::write(cleanup_marker(dir.path()), b"").unwrap();
         std::fs::write(dir.path().join("frame_000002.jpg.part"), b"partial").unwrap();
         std::fs::write(dir.path().join("frame_000001.jpg.deleting"), b"one").unwrap();
         recover_staged_frames(dir.path()).unwrap();
         assert!(!dir.path().join("frame_000001.jpg").exists(), "a .part file is not a live sequence");
         assert!(!dir.path().join("frame_000001.jpg.deleting").exists());
+    }
+
+    #[test]
+    fn disk_usage_counts_only_finished_frames() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("frame_000001.jpg"), b"abc").unwrap();
+        std::fs::write(dir.path().join("frame_notes.jpg"), b"longer").unwrap();
+        std::fs::write(dir.path().join("frame_000002.jpg.part"), b"partial").unwrap();
+        assert_eq!(frames_bytes(dir.path()), 3);
+    }
+
+    #[test]
+    fn cleanup_ignores_directories_named_like_frames() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("frame_000001.jpg")).unwrap();
+        clean_frames(dir.path(), None).unwrap();
+        assert!(dir.path().join("frame_000001.jpg").is_dir(), "a directory is not a captured frame");
+        assert!(!dir.path().join("trash").join("frame_000001.jpg").exists());
+    }
+
+    #[test]
+    fn clearing_waits_for_a_pending_capture() {
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        app.run("file.new", serde_json::json!({"width": 2, "height": 2})).unwrap();
+        let doc = app.session.active().unwrap().doc.clone();
+        let mut r = Recorder::default();
+        r.enqueue_frame(1, doc, false);
+        let error = r.clear_frames().unwrap_err();
+        assert!(error.contains("Wait"), "a retrying or queued capture blocks cleanup: {error}");
+    }
+
+    #[test]
+    fn a_session_folder_has_one_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = SessionLock::acquire(dir.path()).unwrap();
+        let error = SessionLock::acquire(dir.path()).unwrap_err();
+        assert!(error.contains("already"), "a second writer is refused: {error}");
+        drop(first);
+        let second = SessionLock::acquire(dir.path()).unwrap();
+        drop(second);
     }
 
     #[test]
@@ -476,12 +518,12 @@ mod unit_tests {
     }
 
     #[test]
-    fn interrupted_cleanup_finishes_when_no_frames_remain() {
+    fn interrupted_cleanup_restores_even_when_no_frames_remain() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("frame_000001.jpg.deleting"), b"one").unwrap();
         recover_staged_frames(dir.path()).unwrap();
-        assert!(!dir.path().join("frame_000001.jpg.deleting").exists(), "an empty sequence discards staged files");
-        assert!(!dir.path().join("frame_000001.jpg").exists());
+        assert!(dir.path().join("frame_000001.jpg").exists(), "an uncommitted cleanup restores every staged frame");
+        assert!(!dir.path().join("frame_000001.jpg.deleting").exists());
     }
 
     #[test]
