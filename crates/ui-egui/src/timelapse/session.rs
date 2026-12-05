@@ -233,7 +233,8 @@ pub(super) fn quarantine_staged_frames(folder: &Path) -> Result<(), String> {
     let mut staged = Vec::new();
     for entry in std::fs::read_dir(folder).map_err(|e| e.to_string())? {
         let entry = entry.map_err(|e| e.to_string())?;
-        if !entry.file_type().is_ok_and(|kind| kind.is_file()) {
+        let kind = entry.file_type().map_err(|e| e.to_string())?;
+        if !kind.is_file() {
             continue;
         }
         let name = entry.file_name();
@@ -458,7 +459,8 @@ pub(super) fn clean_frames(folder: &Path, up_to: Option<u32>) -> Result<u32, Str
     let mut targets = Vec::new();
     for entry in std::fs::read_dir(folder).map_err(|e| e.to_string())? {
         let entry = entry.map_err(|e| e.to_string())?;
-        if !entry.file_type().is_ok_and(|kind| kind.is_file()) {
+        let kind = entry.file_type().map_err(|e| e.to_string())?;
+        if !kind.is_file() {
             continue;
         }
         let name = entry.file_name();

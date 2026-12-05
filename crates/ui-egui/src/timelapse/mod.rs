@@ -391,6 +391,12 @@ impl Recorder {
         // Re-attaching the same folder for a new document id must reuse its own lock, not fight it.
         let lock =
             if self.session.as_ref().is_some_and(|s| s.folder == folder) && self.session_lock.is_some() { None } else { Some(SessionLock::acquire(&folder)?) };
+        // The folder was chosen before the lock. Re-read its owner now that we hold the lock:
+        // another instance may have claimed it in the gap, and adopting its frames would mix
+        // two documents.
+        if folder_owned_by_other(&folder, path) || (!folder_owned_by(&folder, path) && folder_has_frames(&folder)) {
+            return Err(tl!("The session folder was claimed by another document; start recording again.").to_string());
+        }
         clear_spool(&folder);
         let file = folder.join("session.json");
         let (mut state, fresh) = match std::fs::read_to_string(&file) {
