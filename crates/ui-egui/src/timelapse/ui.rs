@@ -315,12 +315,23 @@ pub fn overlay_windows(app: &mut PhotocraftApp, ctx: &egui::Context) {
     }
 }
 
-/// A themed combo box that reports a real edit (egui's ComboBox is disallowed by CI).
+/// A themed select dropdown with a visible row label (egui's ComboBox is disallowed by CI).
 fn pick(ui: &mut egui::Ui, label: &'static str, value: &mut String, options: &[(&'static str, &'static str)], tip: &'static str) -> bool {
-    let entries: Vec<Entry<String>> = options.iter().map(|(id, text)| Entry::new((*id).to_string(), *text)).collect();
-    let out = ComboBox::new(label, Bind::bound(value), &entries).show(ui);
-    out.edit.response.on_hover_text(tip);
-    !out.edit.events.is_empty()
+    let entries: Vec<Entry<&'static str>> = options.iter().map(|(id, text)| Entry::new(*id, *text)).collect();
+    let current = options.iter().find(|(id, _)| *id == value.as_str()).or_else(|| options.first()).map_or("", |(id, _)| *id);
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        ui.label(label);
+        let picked = Select::new(label, Bind::given(current), &entries).show(ui);
+        if let Some(next) = picked.value().copied()
+            && next != value.as_str()
+        {
+            *value = next.to_string();
+            changed = true;
+        }
+        picked.response.on_hover_text(tip);
+    });
+    changed
 }
 
 fn clock(secs: f64) -> String {

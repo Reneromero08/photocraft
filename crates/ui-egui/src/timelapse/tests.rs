@@ -160,7 +160,10 @@ mod ui_tests {
         lock(&Timelapse::handle(h.state())).wb.target = 45.0;
         h.run_steps(4);
         assert_eq!(lock(&Timelapse::handle(h.state())).wb.target, 45.0, "an edit must not snap back");
-        h.query_all_by_label("Output").next().unwrap_or_else(|| panic!("Settings has no Output selector"));
+        let output = h.get_by_role_and_label(Role::ComboBox, "Output");
+        assert_eq!(output.accesskit_node().value().as_deref(), Some("Full clip only"), "dropdowns show display labels, not raw keys");
+        h.get_by_role_and_label(Role::ComboBox, "Resolution");
+        h.get_by_role_and_label(Role::ComboBox, "Quality");
     }
 }
 

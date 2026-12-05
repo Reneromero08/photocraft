@@ -31,7 +31,7 @@ use craft::behavior::IconId;
 use craft::theme::variant::Tone;
 use craft::ui::contract::{Bind, Entry, Props as _, Show as _};
 use craft::ui::display::Icon;
-use craft::ui::pickers::ComboBox;
+use craft::ui::pickers::Select;
 use craft::ui::primitives::IconSpec;
 use egui::RichText;
 use egui::{DragValue, TextEdit, Window};
